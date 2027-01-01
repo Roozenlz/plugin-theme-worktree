@@ -8,8 +8,8 @@ on:
 jobs:
   cd:
     uses: halo-sigs/reusable-workflows/.github/workflows/plugin-cd.yaml@v4
-    # 上架 Halo 官方应用市场后，取消下方注释并配置 Secrets HALO_PAT 与实际 app-id，
-    # 同时将 skip-appstore-release 改为 false。
+    # 应用市场已创建 app-lsfhjxit；待审核通过并在 GitHub Secrets 配置 HALO_PAT 后，
+    # 取消下方 secrets 注释并将 skip-appstore-release 改为 false。
     # secrets:
     #   halo-pat: ${{ secrets.HALO_PAT }}
     permissions:
@@ -21,4 +21,4 @@ jobs:
       ui-path: "ui"
       skip-node-setup: false
       skip-appstore-release: true
-      # app-id: app-XXXXX
+      app-id: app-lsfhjxit
