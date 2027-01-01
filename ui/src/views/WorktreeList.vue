@@ -465,20 +465,14 @@ onMounted(() => fetchList());
             <template #icon><IconTrash /></template>
             清理失效 ({{ missingCount }})
           </VButton>
-          <VButton type="secondary" @click="handleOpenAdd">
+          <VButton @click="handleOpenAdd">
             <template #icon><IconPlus /></template>
             手动登记
           </VButton>
-          <button
-            type="button"
-            class="wt-btn-contrast"
-            style="height: 36px; padding: 0 14px; font-size: 13px;"
-            :disabled="scanning"
-            @click="handleScan"
-          >
-            <IconRefresh />
-            {{ scanning ? "扫描中..." : "扫描根目录" }}
-          </button>
+          <VButton type="secondary" :loading="scanning" @click="handleScan">
+            <template #icon><IconRefresh /></template>
+            扫描根目录
+          </VButton>
         </VSpace>
       </template>
     </VPageHeader>

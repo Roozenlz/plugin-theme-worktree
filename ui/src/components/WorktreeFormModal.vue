@@ -138,7 +138,7 @@ async function loadBrowse(targetPath?: string) {
   } catch (err: unknown) {
     browseError.value =
       (err as { response?: { data?: { message?: string } } })?.response?.data?.message ||
-      "读取目录失败，请确认扫描根目录已正确挂载";
+      "读取目录失败，请确认扫描根目录存在且可读";
   } finally {
     browsing.value = false;
   }
@@ -490,15 +490,9 @@ async function handleSubmit() {
 
     <template #footer>
       <VSpace>
-        <button
-          type="button"
-          class="wt-btn-contrast"
-          style="height: 36px; padding: 0 18px; font-size: 13px;"
-          :disabled="saving"
-          @click="handleSubmit"
-        >
-          {{ saving ? "保存中..." : "保存" }}
-        </button>
+        <VButton type="secondary" :loading="saving" @click="handleSubmit">
+          保存
+        </VButton>
         <VButton @click="emit('close')">取消</VButton>
       </VSpace>
     </template>
