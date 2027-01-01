@@ -3,7 +3,8 @@ package top.roozen.themeworktree.core;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -13,10 +14,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.springframework.data.domain.Sort;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -42,6 +45,15 @@ class WorktreeManagerServiceTest {
         return theme;
     }
 
+    private WorktreePluginSettings settingsWithRoot(Path root) {
+        var settings = WorktreePluginSettings.defaults();
+        var scanRoot = new WorktreePluginSettings.ScanRoot();
+        scanRoot.setPath(root.toAbsolutePath().normalize().toString());
+        scanRoot.setMaxDepth(2);
+        settings.getBasic().setScanRoots(List.of(scanRoot));
+        return settings;
+    }
+
     private ThemeWorktree existingWorktree(Path wtDir, boolean enabled, String shadowThemeName) {
         var wt = new ThemeWorktree();
         var meta = new Metadata();
@@ -65,6 +77,7 @@ class WorktreeManagerServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void disablingWorktreeCleansShadowThemeAndClearsStatus(@TempDir Path tempDir) {
         var client = mock(ReactiveExtensionClient.class);
         var settingsService = mock(WorktreeSettingsService.class);
@@ -96,10 +109,11 @@ class WorktreeManagerServiceTest {
         assertThat(updated.getStatus().getShadowThemeName()).isNull();
         assertThat(updated.getStatus().getMessage()).isEqualTo("已禁用");
         verify(overlayManager).cleanupShadowTheme("wt-theme-demo-feat");
-        verify(overlayManager, never()).ensureOverlayAndShadowTheme(any(), any(), any(Boolean.class));
+        verify(overlayManager, never()).ensureOverlayAndShadowTheme(any(), any(), any(Boolean.class), anyList());
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void scanDoesNotResurrectDisabledWorktree(@TempDir Path tempDir) throws IOException {
         Path root = Files.createDirectories(tempDir.resolve("worktrees"));
         Path wtDir = Files.createDirectories(root.resolve("feat"));
@@ -112,22 +126,18 @@ class WorktreeManagerServiceTest {
               version: 2.0.0
             """);
 
-        var settings = WorktreePluginSettings.defaults();
-        var scanRoot = new WorktreePluginSettings.ScanRoot();
-        scanRoot.setPath(root.toString());
-        scanRoot.setMaxDepth(2);
-        settings.getBasic().setScanRoots(List.of(scanRoot));
+        var settings = settingsWithRoot(root);
 
         var client = mock(ReactiveExtensionClient.class);
         var settingsService = mock(WorktreeSettingsService.class);
         var overlayManager = mock(WorktreeOverlayManager.class);
-        when(overlayManager.getThemesRoot()).thenReturn(Path.of(".").toAbsolutePath().normalize().resolve("unused-themes"));
+        when(overlayManager.getThemesRoot()).thenReturn(tempDir.resolve("themes"));
+        when(overlayManager.cleanupOrphanManagedShadows(anySet())).thenReturn(Mono.just(0));
         var mirrorService = mock(ConfigMapMirrorService.class);
         var registry = new WorktreeRegistry();
 
         var disabled = existingWorktree(wtDir, false, null);
         when(settingsService.getSettings()).thenReturn(Mono.just(settings));
-        when(overlayManager.getThemesRoot()).thenReturn(tempDir.resolve("themes"));
         when(client.listAll(any(Class.class), any(ListOptions.class), any(Sort.class)))
             .thenAnswer(inv -> {
                 Class<?> type = inv.getArgument(0);
@@ -143,16 +153,18 @@ class WorktreeManagerServiceTest {
         assertThat(result).isNotNull();
         assertThat(result.discovered()).isEqualTo(1);
         assertThat(result.updated()).isEqualTo(1);
-        verify(overlayManager, never()).ensureOverlayAndShadowTheme(any(), any(), any(Boolean.class));
+        verify(overlayManager, never()).ensureOverlayAndShadowTheme(any(), any(), any(Boolean.class), anyList());
         assertThat(registry.findRoutableBySlug("feat")).isEmpty();
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void concurrentScanIsRejected() throws InterruptedException {
         var client = mock(ReactiveExtensionClient.class);
         var settingsService = mock(WorktreeSettingsService.class);
         var overlayManager = mock(WorktreeOverlayManager.class);
         when(overlayManager.getThemesRoot()).thenReturn(Path.of(".").toAbsolutePath().normalize().resolve("unused-themes"));
+        when(overlayManager.cleanupOrphanManagedShadows(anySet())).thenReturn(Mono.just(0));
         var mirrorService = mock(ConfigMapMirrorService.class);
         var registry = new WorktreeRegistry();
 
@@ -186,15 +198,12 @@ class WorktreeManagerServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void scanAutoCleansMissingRecordWhenEnabled(@TempDir Path tempDir) throws IOException {
         Path root = Files.createDirectories(tempDir.resolve("worktrees"));
         Path deletedDir = tempDir.resolve("worktrees").resolve("gone");
 
-        var settings = WorktreePluginSettings.defaults();
-        var scanRoot = new WorktreePluginSettings.ScanRoot();
-        scanRoot.setPath(root.toString());
-        scanRoot.setMaxDepth(2);
-        settings.getBasic().setScanRoots(List.of(scanRoot));
+        var settings = settingsWithRoot(root);
         settings.getBasic().setAutoCleanupMissing(true);
 
         var client = mock(ReactiveExtensionClient.class);
@@ -202,6 +211,7 @@ class WorktreeManagerServiceTest {
         var overlayManager = mock(WorktreeOverlayManager.class);
         when(overlayManager.getThemesRoot()).thenReturn(tempDir.resolve("themes"));
         when(overlayManager.cleanupShadowTheme("wt-theme-demo-gone")).thenReturn(Mono.empty());
+        when(overlayManager.cleanupOrphanManagedShadows(anySet())).thenReturn(Mono.just(0));
         var mirrorService = mock(ConfigMapMirrorService.class);
         var registry = new WorktreeRegistry();
 
@@ -228,9 +238,11 @@ class WorktreeManagerServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void batchSyncAndReloadRunAcrossReadyWorktrees(@TempDir Path tempDir) {
         var client = mock(ReactiveExtensionClient.class);
         var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(settingsWithRoot(tempDir)));
         var overlayManager = mock(WorktreeOverlayManager.class);
         when(overlayManager.getThemesRoot()).thenReturn(tempDir.resolve("themes"));
         var mirrorService = mock(ConfigMapMirrorService.class);
@@ -247,7 +259,8 @@ class WorktreeManagerServiceTest {
         when(client.fetch(ThemeWorktree.class, "wt-theme-demo-feat")).thenReturn(Mono.just(wt));
         when(mirrorService.mirrorBaseToShadow(any(ThemeWorktree.class))).thenReturn(Mono.just(true));
         when(client.update(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
-        when(overlayManager.ensureOverlayAndShadowTheme(any(ThemeWorktree.class), any(Theme.class), any(Boolean.class)))
+        when(overlayManager.ensureOverlayAndShadowTheme(
+            any(ThemeWorktree.class), any(Theme.class), any(Boolean.class), anyList()))
             .thenReturn(Mono.just(new WorktreeOverlayManager.OverlayResult(
                 "wt-theme-demo-feat", "wt-theme-demo-feat-setting", "wt-theme-demo-feat-config",
                 true, true, java.time.Instant.now(), "2.0.0-wt-feat"
@@ -269,6 +282,7 @@ class WorktreeManagerServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void scanSkipsHiddenSubdirectories(@TempDir Path tempDir) throws IOException {
         Path root = Files.createDirectories(tempDir.resolve(".worktrees-root"));
         String manifest = """
@@ -287,15 +301,12 @@ class WorktreeManagerServiceTest {
         Files.createDirectories(hiddenStagingWt.resolve("templates"));
         Files.writeString(hiddenStagingWt.resolve("theme.yaml"), manifest);
 
-        var settings = WorktreePluginSettings.defaults();
-        var scanRoot = new WorktreePluginSettings.ScanRoot();
-        scanRoot.setPath(root.toString());
-        scanRoot.setMaxDepth(2);
-        settings.getBasic().setScanRoots(List.of(scanRoot));
+        var settings = settingsWithRoot(root);
 
         var client = mock(ReactiveExtensionClient.class);
         var settingsService = mock(WorktreeSettingsService.class);
         var overlayManager = mock(WorktreeOverlayManager.class);
+        when(overlayManager.cleanupOrphanManagedShadows(anySet())).thenReturn(Mono.just(0));
         var mirrorService = mock(ConfigMapMirrorService.class);
         var registry = new WorktreeRegistry();
 
@@ -309,7 +320,8 @@ class WorktreeManagerServiceTest {
             });
         when(client.create(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
         when(client.update(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
-        when(overlayManager.ensureOverlayAndShadowTheme(any(ThemeWorktree.class), any(Theme.class), any(Boolean.class)))
+        when(overlayManager.ensureOverlayAndShadowTheme(
+            any(ThemeWorktree.class), any(Theme.class), any(Boolean.class), anyList()))
             .thenReturn(Mono.just(new WorktreeOverlayManager.OverlayResult(
                 "wt-theme-demo-feat-a", "wt-theme-demo-feat-a-setting", "wt-theme-demo-feat-a-config",
                 true, false, null, "1.0.0-wt-feat-a"
@@ -328,6 +340,7 @@ class WorktreeManagerServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void listAllExcludesSoftDeletedWorktrees(@TempDir Path tempDir) {
         var client = mock(ReactiveExtensionClient.class);
         var settingsService = mock(WorktreeSettingsService.class);
@@ -351,6 +364,7 @@ class WorktreeManagerServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void browseDirectoriesRespectsAllowedRootsAndDetectsThemes(@TempDir Path tempDir) throws IOException {
         Path root = Files.createDirectories(tempDir.resolve("worktrees"));
         Path repoDir = Files.createDirectories(root.resolve("repo-group"));
@@ -367,11 +381,7 @@ class WorktreeManagerServiceTest {
         Files.createDirectories(root.resolve(".hidden-tmp"));
         Files.createDirectories(root.resolve("node_modules"));
 
-        var settings = WorktreePluginSettings.defaults();
-        var scanRoot = new WorktreePluginSettings.ScanRoot();
-        scanRoot.setPath(root.toString());
-        scanRoot.setMaxDepth(2);
-        settings.getBasic().setScanRoots(List.of(scanRoot));
+        var settings = settingsWithRoot(root);
 
         var client = mock(ReactiveExtensionClient.class);
         var settingsService = mock(WorktreeSettingsService.class);
@@ -399,5 +409,134 @@ class WorktreeManagerServiceTest {
         assertThatThrownBy(() -> service.browseDirectories(tempDir.toString()).block())
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("扫描根目录");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void syncRejectsWorktreePathOutsideAllowedRoots(@TempDir Path tempDir) {
+        Path allowedRoot = tempDir.resolve("allowed");
+        Path tamperedDir = tempDir.resolve("outside");
+
+        var client = mock(ReactiveExtensionClient.class);
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(settingsWithRoot(allowedRoot)));
+        var overlayManager = mock(WorktreeOverlayManager.class);
+        var mirrorService = mock(ConfigMapMirrorService.class);
+        var registry = new WorktreeRegistry();
+
+        var tampered = existingWorktree(tamperedDir, true, "wt-theme-demo-feat");
+        when(client.fetch(ThemeWorktree.class, "wt-theme-demo-feat")).thenReturn(Mono.just(tampered));
+        when(client.listAll(any(Class.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.just(baseTheme()));
+        when(client.update(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+
+        var service = new WorktreeManagerService(client, settingsService, overlayManager, mirrorService, registry);
+        var reloaded = service.reload("wt-theme-demo-feat").block();
+
+        assertThat(reloaded).isNotNull();
+        assertThat(reloaded.getStatus().getPhase()).isEqualTo(ThemeWorktree.Phase.ERROR);
+        assertThat(reloaded.getStatus().getShadowThemeName()).isNull();
+        assertThat(reloaded.getStatus().getMessage()).contains("扫描根目录");
+        verify(overlayManager, never()).ensureOverlayAndShadowTheme(any(), any(), any(Boolean.class), anyList());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void registerManualRejectsDuplicatePathAndDuplicateSlugWithConflict(@TempDir Path tempDir) throws IOException {
+        Path root = Files.createDirectories(tempDir.resolve("worktrees"));
+        Path existingDir = Files.createDirectories(root.resolve("feat-a"));
+        Files.createDirectories(existingDir.resolve("templates"));
+        Files.writeString(existingDir.resolve("theme.yaml"), """
+            metadata:
+              name: theme-demo
+            spec:
+              displayName: Demo
+              version: 1.0.0
+            """);
+        Path secondDir = Files.createDirectories(root.resolve("feat-b"));
+        Files.createDirectories(secondDir.resolve("templates"));
+        Files.writeString(secondDir.resolve("theme.yaml"), """
+            metadata:
+              name: theme-demo
+            spec:
+              displayName: Demo
+              version: 1.0.0
+            """);
+
+        var existing = existingWorktree(existingDir, true, "wt-theme-demo-feat");
+
+        var client = mock(ReactiveExtensionClient.class);
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(settingsWithRoot(root)));
+        var overlayManager = mock(WorktreeOverlayManager.class);
+        var mirrorService = mock(ConfigMapMirrorService.class);
+        var registry = new WorktreeRegistry();
+
+        when(client.listAll(any(Class.class), any(ListOptions.class), any(Sort.class)))
+            .thenAnswer(inv -> {
+                Class<?> type = inv.getArgument(0);
+                if (type.equals(Theme.class)) return Flux.just(baseTheme());
+                if (type.equals(ThemeWorktree.class)) return Flux.just(existing);
+                return Flux.empty();
+            });
+
+        var service = new WorktreeManagerService(client, settingsService, overlayManager, mirrorService, registry);
+
+        // Non-normalized duplicate path pointing to the same directory
+        String unnormalized = root.resolve("sub").resolve("..").resolve("feat-a").toString();
+        assertThatThrownBy(() -> service.registerManual(
+            new WorktreeManagerService.RegisterRequest(unnormalized, "new-slug", "Dup", "MIRROR", true, true)
+        ).block())
+            .isInstanceOf(WorktreeConflictException.class)
+            .hasMessageContaining("feat");
+
+        // Different directory requesting already-occupied slug
+        assertThatThrownBy(() -> service.registerManual(
+            new WorktreeManagerService.RegisterRequest(secondDir.toString(), "feat", "DupSlug", "MIRROR", true, true)
+        ).block())
+            .isInstanceOf(WorktreeConflictException.class)
+            .hasMessageContaining("feat");
+
+        verify(client, never()).create(any(ThemeWorktree.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void refreshRegistryAndRestoreShadowsReconcilesOrphans(@TempDir Path tempDir) {
+        var client = mock(ReactiveExtensionClient.class);
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(settingsWithRoot(tempDir)));
+        var overlayManager = mock(WorktreeOverlayManager.class);
+        when(overlayManager.cleanupOrphanManagedShadows(anySet())).thenReturn(Mono.just(1));
+        var mirrorService = mock(ConfigMapMirrorService.class);
+        when(mirrorService.mirrorBaseToShadow(any(ThemeWorktree.class))).thenReturn(Mono.just(true));
+        var registry = new WorktreeRegistry();
+
+        var active = existingWorktree(tempDir.resolve("active"), true, "wt-theme-demo-feat");
+        var disabled = existingWorktree(tempDir.resolve("disabled"), false, null);
+        disabled.getMetadata().setName("wt-theme-demo-paused");
+        disabled.getSpec().setSlug("paused");
+
+        when(client.listAll(any(Class.class), any(ListOptions.class), any(Sort.class)))
+            .thenAnswer(inv -> {
+                Class<?> type = inv.getArgument(0);
+                if (type.equals(Theme.class)) return Flux.just(baseTheme());
+                if (type.equals(ThemeWorktree.class)) return Flux.just(active, disabled);
+                return Flux.empty();
+            });
+        when(client.update(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(overlayManager.ensureOverlayAndShadowTheme(
+            any(ThemeWorktree.class), any(Theme.class), any(Boolean.class), anyList()))
+            .thenReturn(Mono.just(new WorktreeOverlayManager.OverlayResult(
+                "wt-theme-demo-feat", null, null, true, false, null, "1.0.0-wt-feat"
+            )));
+
+        var service = new WorktreeManagerService(client, settingsService, overlayManager, mirrorService, registry);
+        service.refreshRegistryAndRestoreShadows().block();
+
+        ArgumentCaptor<Set<String>> captor = ArgumentCaptor.forClass(Set.class);
+        verify(overlayManager).cleanupOrphanManagedShadows(captor.capture());
+        assertThat(captor.getValue()).contains("wt-theme-demo-feat");
+        assertThat(captor.getValue()).doesNotContain("wt-theme-demo-paused");
     }
 }

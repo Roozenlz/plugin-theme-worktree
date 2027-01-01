@@ -3,6 +3,7 @@ package top.roozen.themeworktree.core;
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -138,7 +139,14 @@ public class WorktreeManagerService {
                             });
                     }, 2)
                     .collectList()
-                    .doOnNext(registry::replaceAll)
+                    .flatMap(restored -> {
+                        registry.replaceAll(restored);
+                        return overlayManager.cleanupOrphanManagedShadows(collectActiveShadowThemeNames(restored))
+                            .onErrorResume(e -> {
+                                log.warn("Failed reconciling orphan shadow themes: {}", e.getMessage());
+                                return Mono.just(0);
+                            });
+                    })
                     .then();
             });
     }
@@ -312,6 +320,12 @@ public class WorktreeManagerService {
             .then();
 
         return upsertChain.then(markMissingChain)
+            .then(listAll())
+            .flatMap(currentList -> overlayManager.cleanupOrphanManagedShadows(collectActiveShadowThemeNames(currentList))
+                .onErrorResume(e -> {
+                    log.warn("Failed reconciling orphan shadow themes after scan: {}", e.getMessage());
+                    return Mono.just(0);
+                }))
             .then(Mono.fromSupplier(() ->
                 new ScanResult(discovered.size(), counters[0], counters[1], counters[2], errors)));
     }
@@ -453,7 +467,36 @@ public class WorktreeManagerService {
                     ));
                 }
 
-                Path path = Path.of(req.worktreePath().trim()).toAbsolutePath().normalize();
+                Path path;
+                try {
+                    path = Path.of(req.worktreePath().trim()).toAbsolutePath().normalize();
+                } catch (InvalidPathException e) {
+                    return Mono.error(new IllegalArgumentException("无效的目录路径: " + req.worktreePath()));
+                }
+                Path pathReal = tryRealPath(path);
+                for (ThemeWorktree existing : existingList) {
+                    if (existing.getSpec() == null || StringUtils.isBlank(existing.getSpec().getWorktreePath())) {
+                        continue;
+                    }
+                    Path existingPath;
+                    try {
+                        existingPath = Path.of(existing.getSpec().getWorktreePath().trim()).toAbsolutePath().normalize();
+                    } catch (InvalidPathException ignored) {
+                        continue;
+                    }
+                    Path existingReal = tryRealPath(existingPath);
+                    boolean samePath = existingPath.equals(path)
+                        || (pathReal != null && existingReal != null && existingReal.equals(pathReal));
+                    if (samePath) {
+                        String existingSlug = StringUtils.defaultIfBlank(
+                            existing.getSpec().getSlug(),
+                            existing.getMetadata() != null ? existing.getMetadata().getName() : "unknown"
+                        );
+                        return Mono.error(new WorktreeConflictException(
+                            "该目录已登记为 " + existingSlug + "，请勿重复登记"
+                        ));
+                    }
+                }
                 return Mono.fromCallable(() -> metadataParser.parse(path))
                     .subscribeOn(Schedulers.boundedElastic())
                     .flatMap(metaOpt -> {
@@ -477,7 +520,7 @@ public class WorktreeManagerService {
                             ? WorktreePathSecurity.sanitizeSlug(req.slug())
                             : pickUniqueSlug(path.getFileName().toString(), meta.branch(), usedSlugs);
                         if (usedSlugs.contains(desiredSlug)) {
-                            return Mono.error(new IllegalArgumentException("slug 已被占用: " + desiredSlug));
+                            return Mono.error(new WorktreeConflictException("slug 已被占用: " + desiredSlug));
                         }
 
                         String crName = WorktreePathSecurity.buildShadowThemeName(meta.baseThemeName(), desiredSlug);
@@ -537,7 +580,7 @@ public class WorktreeManagerService {
                                 .filter(o -> !o.getMetadata().getName().equals(name))
                                 .anyMatch(o -> o.getSpec() != null && nextSlug.equalsIgnoreCase(o.getSpec().getSlug()));
                             if (conflict) {
-                                return Mono.error(new IllegalArgumentException("slug 已被占用: " + nextSlug));
+                                return Mono.error(new WorktreeConflictException("slug 已被占用: " + nextSlug));
                             }
                             wt.getSpec().setSlug(nextSlug);
                             slugChanged = true;
@@ -700,7 +743,17 @@ public class WorktreeManagerService {
     }
 
     private Mono<ThemeWorktree> syncOneInternal(ThemeWorktree wt, Theme baseTheme, boolean requestReload) {
-        return overlayManager.ensureOverlayAndShadowTheme(wt, baseTheme, requestReload)
+        return settingsService.getSettings()
+            .flatMap(settings -> {
+                List<WorktreePluginSettings.ScanRoot> scanRoots = settings.getBasic().effectiveScanRoots();
+                String worktreePath = wt.getSpec() != null ? wt.getSpec().getWorktreePath() : null;
+                if (!WorktreePathSecurity.isWithinAllowedRoots(worktreePath, scanRoots)) {
+                    return Mono.error(new SecurityException(
+                        "路径不在允许的扫描根目录内，已拒绝同步: " + StringUtils.defaultString(worktreePath)
+                    ));
+                }
+                return overlayManager.ensureOverlayAndShadowTheme(wt, baseTheme, requestReload, scanRoots);
+            })
             .flatMap(result -> {
                 var status = wt.getStatus() != null ? wt.getStatus() : new ThemeWorktree.Status();
                 status.setShadowThemeName(result.shadowThemeName());
@@ -728,12 +781,47 @@ public class WorktreeManagerService {
             })
             .onErrorResume(e -> {
                 var status = wt.getStatus() != null ? wt.getStatus() : new ThemeWorktree.Status();
+                if (e instanceof SecurityException) {
+                    status.setShadowThemeName(null);
+                    status.setShadowSettingName(null);
+                    status.setShadowConfigMapName(null);
+                }
                 status.setPhase(ThemeWorktree.Phase.ERROR);
                 status.setMessage(e.getMessage());
                 status.setLastSyncedAt(Instant.now());
                 wt.setStatus(status);
                 return client.update(wt);
             });
+    }
+
+    private Set<String> collectActiveShadowThemeNames(List<ThemeWorktree> worktrees) {
+        Set<String> active = new HashSet<>();
+        if (worktrees == null) {
+            return active;
+        }
+        for (ThemeWorktree wt : worktrees) {
+            if (!isNotDeleted(wt) || !wt.isEnabled()) {
+                continue;
+            }
+            if (wt.getStatus() != null && StringUtils.isNotBlank(wt.getStatus().getShadowThemeName())) {
+                active.add(wt.getStatus().getShadowThemeName());
+            }
+            if (wt.getSpec() != null
+                && StringUtils.isNotBlank(wt.getSpec().getBaseThemeName())
+                && StringUtils.isNotBlank(wt.getSpec().getSlug())) {
+                active.add(WorktreePathSecurity.buildShadowThemeName(
+                    wt.getSpec().getBaseThemeName(), wt.getSpec().getSlug()));
+            }
+        }
+        return active;
+    }
+
+    private static Path tryRealPath(Path path) {
+        try {
+            return Files.exists(path) ? path.toRealPath() : null;
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private void trackBaseConfigMaps(Map<String, Theme> baseThemes) {

@@ -14,6 +14,7 @@ import run.halo.app.core.extension.endpoint.CustomEndpoint;
 import run.halo.app.extension.GroupVersion;
 import top.roozen.themeworktree.config.WorktreeSettingsService;
 import top.roozen.themeworktree.core.ThemeContextBridge;
+import top.roozen.themeworktree.core.WorktreeConflictException;
 import top.roozen.themeworktree.core.WorktreeManagerService;
 import top.roozen.themeworktree.core.WorktreeOverlayManager;
 
@@ -117,6 +118,8 @@ public class WorktreeConsoleEndpoint implements CustomEndpoint {
         return request.bodyToMono(WorktreeManagerService.RegisterRequest.class)
             .flatMap(managerService::registerManual)
             .flatMap(saved -> ServerResponse.ok().bodyValue(saved))
+            .onErrorResume(WorktreeConflictException.class, e ->
+                ServerResponse.status(HttpStatus.CONFLICT).bodyValue(Map.of("message", e.getMessage())))
             .onErrorResume(IllegalArgumentException.class, e ->
                 ServerResponse.badRequest().bodyValue(Map.of("message", e.getMessage())));
     }
@@ -127,6 +130,8 @@ public class WorktreeConsoleEndpoint implements CustomEndpoint {
             .flatMap(req -> managerService.update(name, req))
             .flatMap(saved -> ServerResponse.ok().bodyValue(saved))
             .switchIfEmpty(ServerResponse.notFound().build())
+            .onErrorResume(WorktreeConflictException.class, e ->
+                ServerResponse.status(HttpStatus.CONFLICT).bodyValue(Map.of("message", e.getMessage())))
             .onErrorResume(IllegalArgumentException.class, e ->
                 ServerResponse.badRequest().bodyValue(Map.of("message", e.getMessage())));
     }

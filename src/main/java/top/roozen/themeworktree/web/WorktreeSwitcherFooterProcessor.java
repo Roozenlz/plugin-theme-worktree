@@ -57,7 +57,7 @@ public class WorktreeSwitcherFooterProcessor implements TemplateFooterProcessor 
                     ServerWebExchange exchange = extractExchange(context);
                     allowMono = exchange != null
                         ? hostPolicy.isAllowed(exchange, settings)
-                        : Mono.just(settings.getSecurity().isAllowLocalhostAnonymous());
+                        : Mono.just(false);
                 }
 
                 return allowMono.doOnNext(allowed -> {

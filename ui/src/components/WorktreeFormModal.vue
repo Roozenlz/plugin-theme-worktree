@@ -161,6 +161,10 @@ function switchRoot(root: string) {
 }
 
 function selectDirectoryEntry(entry: BrowseEntry) {
+  if (entry.alreadyRegistered) {
+    Toast.info("该目录已登记，请直接在列表中编辑");
+    return;
+  }
   const parsed = stripMatchingRoot(entry.path);
   if (parsed.root) {
     selectedRoot.value = parsed.root;
@@ -370,6 +374,8 @@ async function handleSubmit() {
                 v-for="entry in browseData.entries"
                 :key="entry.path"
                 class="wt-dir-item"
+                :class="{ 'wt-dir-item--disabled': entry.hasThemeYaml && entry.alreadyRegistered }"
+                :aria-disabled="entry.hasThemeYaml && entry.alreadyRegistered ? 'true' : undefined"
                 @click="handleBrowseRowClick(entry)"
               >
                 <span class="wt-dir-icon" :class="{ 'wt-dir-icon--theme': entry.hasThemeYaml }">
@@ -391,10 +397,12 @@ async function handleSubmit() {
                   v-if="entry.hasThemeYaml"
                   type="button"
                   class="wt-dir-select-btn"
+                  :disabled="entry.alreadyRegistered"
+                  :title="entry.alreadyRegistered ? '该目录已登记，不能重复选择' : '选择该目录'"
                   @click.stop="selectDirectoryEntry(entry)"
                 >
-                  <IconCheck />
-                  选择
+                  <IconCheck v-if="!entry.alreadyRegistered" />
+                  {{ entry.alreadyRegistered ? "已登记" : "选择" }}
                 </button>
                 <IconChevronRight v-else class="wt-dir-chevron" />
               </li>

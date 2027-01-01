@@ -10,8 +10,17 @@ metadata:
     rbac.authorization.halo.run/ui-permissions: '["plugin:theme-worktree:manage"]'
 rules:
   - apiGroups: [ "console.api.worktree.roozen.top" ]
-    resources: [ "worktrees", "worktrees/browse", "worktrees/scan", "worktrees/reload", "worktrees/reload-all", "worktrees/sync-config", "worktrees/sync-config-all", "worktrees/cleanup", "themes" ]
+    resources: [ "worktrees", "worktrees/reload", "worktrees/sync-config" ]
     verbs: [ "get", "list", "create", "update", "delete" ]
+  # Halo RequestInfoFactory treats POST /{resource}/{name} (without subresource) as a non-resource request
+  # with verb "create" and path = full URL path; these 4 collection-level POST endpoints match nonResourceURLs.
+  - nonResourceURLs:
+      - "/apis/console.api.worktree.roozen.top/v1alpha1/worktrees/scan"
+      - "/apis/console.api.worktree.roozen.top/v1alpha1/worktrees/cleanup"
+      - "/apis/console.api.worktree.roozen.top/v1alpha1/worktrees/sync-config-all"
+      - "/apis/console.api.worktree.roozen.top/v1alpha1/worktrees/reload-all"
+    verbs: [ "create" ]
+  # Custom model CR is read-only for role holders; all writes go through the validated custom endpoints above.
   - apiGroups: [ "worktree.roozen.top" ]
     resources: [ "themeworktrees" ]
-    verbs: [ "get", "list", "create", "update", "delete" ]
+    verbs: [ "get", "list" ]
