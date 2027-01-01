@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -14,6 +15,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -30,6 +34,7 @@ import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.plugin.PluginsRootGetter;
+import top.roozen.themeworktree.config.WorktreePluginSettings;
 import top.roozen.themeworktree.extension.ThemeWorktree;
 
 @Slf4j
@@ -38,6 +43,7 @@ import top.roozen.themeworktree.extension.ThemeWorktree;
 public class WorktreeOverlayManager {
 
     private static final Duration IO_TIMEOUT = Duration.ofSeconds(15);
+    private static final Duration DEFAULT_ORPHAN_DIR_GRACE_PERIOD = Duration.ofMinutes(2);
     private static final List<String> SCREENSHOT_CANDIDATES = List.of(
         "screenshot.png", "screenshot.jpg", "screenshot.jpeg", "screenshot.webp"
     );
@@ -62,23 +68,32 @@ public class WorktreeOverlayManager {
         return pluginsRoot.toAbsolutePath().normalize().getParent().resolve("themes");
     }
 
-    public Mono<OverlayResult> ensureOverlayAndShadowTheme(ThemeWorktree wt, Theme baseTheme) {
-        return ensureOverlayAndShadowTheme(wt, baseTheme, false);
-    }
-
-    public Mono<OverlayResult> ensureOverlayAndShadowTheme(ThemeWorktree wt, Theme baseTheme, boolean requestReload) {
-        return Mono.fromCallable(() -> buildOverlayFiles(wt, baseTheme))
+    public Mono<OverlayResult> ensureOverlayAndShadowTheme(
+        ThemeWorktree wt,
+        Theme baseTheme,
+        boolean requestReload,
+        List<WorktreePluginSettings.ScanRoot> allowedScanRoots
+    ) {
+        return Mono.fromCallable(() -> buildOverlayFiles(getThemesRoot(), wt, baseTheme, allowedScanRoots))
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(IO_TIMEOUT)
             .flatMap(result -> upsertShadowThemeCr(wt, baseTheme, result, requestReload).thenReturn(result));
     }
 
-    OverlayResult buildOverlayFiles(ThemeWorktree wt, Theme baseTheme) throws IOException {
-        Path themesRoot = getThemesRoot();
-        return buildOverlayFiles(themesRoot, wt, baseTheme);
-    }
-
-    OverlayResult buildOverlayFiles(Path themesRoot, ThemeWorktree wt, Theme baseTheme) throws IOException {
+    OverlayResult buildOverlayFiles(
+        Path themesRoot,
+        ThemeWorktree wt,
+        Theme baseTheme,
+        List<WorktreePluginSettings.ScanRoot> allowedScanRoots
+    ) throws IOException {
+        if (wt == null || wt.getSpec() == null || StringUtils.isBlank(wt.getSpec().getWorktreePath())) {
+            throw new SecurityException("Missing worktreePath");
+        }
+        if (!WorktreePathSecurity.isWithinAllowedRoots(wt.getSpec().getWorktreePath(), allowedScanRoots)) {
+            throw new SecurityException(
+                "路径不在允许的扫描根目录内，已拒绝构建覆盖层: " + wt.getSpec().getWorktreePath()
+            );
+        }
         String baseName = wt.getSpec().getBaseThemeName();
         String slug = wt.getSpec().getSlug();
         Path worktreePath = Path.of(wt.getSpec().getWorktreePath()).toAbsolutePath().normalize();
@@ -256,21 +271,29 @@ public class WorktreeOverlayManager {
             .flatMap(theme -> {
                 if (!isManagedShadow(theme)) {
                     log.warn("Refusing to delete non-managed theme: {}", shadowThemeName);
+                    return Mono.just(false);
+                }
+                return client.delete(theme).thenReturn(true);
+            })
+            .defaultIfEmpty(true)
+            .flatMap(canDeleteOverlay -> {
+                if (!Boolean.TRUE.equals(canDeleteOverlay)) {
                     return Mono.empty();
                 }
-                return client.delete(theme).then();
-            })
-            .then(Mono.fromRunnable(() -> {
-                try {
-                    Path overlayDir = getThemesRoot().resolve(shadowThemeName).normalize();
-                    if (overlayDir.startsWith(getThemesRoot().toAbsolutePath().normalize())
-                        && shadowThemeName.startsWith("wt-")) {
-                        deletePathNoFollow(overlayDir);
+                return Mono.fromRunnable(() -> {
+                    try {
+                        Path themesRoot = getThemesRoot().toAbsolutePath().normalize();
+                        Path overlayDir = themesRoot.resolve(shadowThemeName).normalize();
+                        if (overlayDir.startsWith(themesRoot)
+                            && !overlayDir.equals(themesRoot)
+                            && shadowThemeName.startsWith("wt-")) {
+                            deletePathNoFollow(overlayDir);
+                        }
+                    } catch (IOException e) {
+                        log.warn("Failed to remove overlay directory for {}: {}", shadowThemeName, e.getMessage());
                     }
-                } catch (IOException e) {
-                    log.warn("Failed to remove overlay directory for {}: {}", shadowThemeName, e.getMessage());
-                }
-            }).subscribeOn(Schedulers.boundedElastic()).then());
+                }).subscribeOn(Schedulers.boundedElastic()).then();
+            });
     }
 
     public Mono<Void> cleanupAllManagedShadows() {
@@ -278,6 +301,89 @@ public class WorktreeOverlayManager {
             .filter(WorktreeOverlayManager::isManagedShadow)
             .flatMap(theme -> cleanupShadowTheme(theme.getMetadata().getName()))
             .then();
+    }
+
+    /**
+     * Reconcile orphan managed shadow Theme CRs and stale {@code wt-*} overlay directories left behind
+     * when a {@link ThemeWorktree} CR is deleted externally. Only touches Themes labeled
+     * {@code worktree.roozen.top/managed=true} and non-symlink {@code wt-*} overlay directories not
+     * referenced by any active worktree.
+     */
+    public Mono<Integer> cleanupOrphanManagedShadows(Set<String> activeShadowThemeNames) {
+        return cleanupOrphanManagedShadows(activeShadowThemeNames, DEFAULT_ORPHAN_DIR_GRACE_PERIOD);
+    }
+
+    Mono<Integer> cleanupOrphanManagedShadows(Set<String> activeShadowThemeNames, Duration orphanDirGracePeriod) {
+        Set<String> active = activeShadowThemeNames != null ? activeShadowThemeNames : Set.of();
+        Duration grace = orphanDirGracePeriod != null ? orphanDirGracePeriod : DEFAULT_ORPHAN_DIR_GRACE_PERIOD;
+        Set<String> cleanedCrNames = ConcurrentHashMap.newKeySet();
+        Set<String> nonManagedThemeNames = ConcurrentHashMap.newKeySet();
+        AtomicInteger orphanCrCount = new AtomicInteger(0);
+
+        return client.listAll(Theme.class, ListOptions.builder().build(), org.springframework.data.domain.Sort.unsorted())
+            .filter(theme -> theme != null && theme.getMetadata() != null && StringUtils.isNotBlank(theme.getMetadata().getName()))
+            .filter(theme -> {
+                String name = theme.getMetadata().getName();
+                if (!isManagedShadow(theme)) {
+                    // Protect non-managed themes whose name happens to start with "wt-" from orphan dir cleanup.
+                    nonManagedThemeNames.add(name);
+                    return false;
+                }
+                return name.startsWith("wt-") && !active.contains(name);
+            })
+            .concatMap(theme -> {
+                String name = theme.getMetadata().getName();
+                cleanedCrNames.add(name);
+                return cleanupShadowTheme(name)
+                    .doOnSuccess(ignored -> orphanCrCount.incrementAndGet())
+                    .onErrorResume(e -> {
+                        log.warn("Failed cleaning orphan shadow theme {}: {}", name, e.getMessage());
+                        return Mono.empty();
+                    });
+            })
+            .then(Mono.fromCallable(() -> {
+                int removedDirs = 0;
+                Path themesRoot = getThemesRoot().toAbsolutePath().normalize();
+                if (!Files.isDirectory(themesRoot, LinkOption.NOFOLLOW_LINKS)) {
+                    return 0;
+                }
+                Instant cutoff = Instant.now().minus(grace);
+                try (var stream = Files.list(themesRoot)) {
+                    for (Path child : stream.toList()) {
+                        Path fileNamePath = child.getFileName();
+                        if (fileNamePath == null) {
+                            continue;
+                        }
+                        String name = fileNamePath.toString();
+                        if (!name.startsWith("wt-")
+                            || active.contains(name)
+                            || cleanedCrNames.contains(name)
+                            || nonManagedThemeNames.contains(name)) {
+                            continue;
+                        }
+                        Path normalizedChild = child.toAbsolutePath().normalize();
+                        if (!normalizedChild.startsWith(themesRoot) || normalizedChild.equals(themesRoot)) {
+                            continue;
+                        }
+                        // Never follow symlinks when scanning orphan overlay directories.
+                        if (!Files.isDirectory(normalizedChild, LinkOption.NOFOLLOW_LINKS)) {
+                            continue;
+                        }
+                        Instant lastModified = Files.getLastModifiedTime(normalizedChild, LinkOption.NOFOLLOW_LINKS)
+                            .toInstant();
+                        if (!grace.isZero() && lastModified.isAfter(cutoff)) {
+                            continue;
+                        }
+                        deletePathNoFollow(normalizedChild);
+                        removedDirs++;
+                        log.info("Removed orphan overlay directory: {}", name);
+                    }
+                } catch (IOException e) {
+                    log.warn("Failed scanning orphan overlay directories in {}: {}", themesRoot, e.getMessage());
+                }
+                return removedDirs;
+            }).subscribeOn(Schedulers.boundedElastic()).timeout(IO_TIMEOUT).onErrorReturn(0))
+            .map(dirCount -> orphanCrCount.get() + dirCount);
     }
 
     public static boolean isManagedShadow(Theme theme) {

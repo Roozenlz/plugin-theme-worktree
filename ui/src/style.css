@@ -1167,6 +1167,15 @@
     background: var(--ui-color-surface-hover);
   }
 
+  .wt-dir-item--disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+  }
+
+  .wt-dir-item--disabled:hover {
+    background: transparent;
+  }
+
   .wt-dir-icon {
     display: inline-flex;
     color: var(--ui-color-foreground-muted);
@@ -1237,6 +1246,13 @@
     font-weight: 600;
     cursor: pointer;
     flex-shrink: 0;
+  }
+
+  .wt-dir-select-btn:disabled {
+    border-color: var(--ui-color-border);
+    background: var(--ui-color-surface-subtle);
+    color: var(--ui-color-foreground-muted);
+    cursor: not-allowed;
   }
 
   .wt-dir-select-btn svg {

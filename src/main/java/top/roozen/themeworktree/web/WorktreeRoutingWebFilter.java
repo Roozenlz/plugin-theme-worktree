@@ -89,6 +89,9 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
                 return hostPolicy.isAllowed(exchange, settings)
                     .flatMap(allowed -> {
                         if (!allowed) {
+                            // Mark explicitly disallowed so footer processor does not render widget either;
+                            // never touch ThemeContext, query params, cookies or worktree assets here.
+                            exchange.getAttributes().put(ResolvedWorktreeContext.ALLOWED_ATTR, Boolean.FALSE);
                             return chain.filter(exchange);
                         }
                         return handleAllowedRequest(exchange, chain, settings);

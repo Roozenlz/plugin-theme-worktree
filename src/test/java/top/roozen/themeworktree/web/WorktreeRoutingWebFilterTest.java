@@ -1,28 +1,43 @@
 package top.roozen.themeworktree.web;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextImpl;
+import org.springframework.security.web.server.context.ServerSecurityContextRepository;
+import org.springframework.security.web.server.context.WebSessionServerSecurityContextRepository;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilterChain;
 import reactor.core.publisher.Mono;
 import run.halo.app.core.user.service.RoleService;
+import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.Metadata;
+import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.app.infra.SystemSetting;
 import run.halo.app.theme.router.ModelConst;
 import top.roozen.themeworktree.config.WorktreePluginSettings;
 import top.roozen.themeworktree.config.WorktreeSettingsService;
@@ -32,6 +47,20 @@ import top.roozen.themeworktree.core.WorktreeRegistry;
 import top.roozen.themeworktree.extension.ThemeWorktree;
 
 class WorktreeRoutingWebFilterTest {
+
+    @SuppressWarnings("unchecked")
+    private WorktreeHostPolicy createHostPolicy(RoleService roleService, boolean disableThemePreview) {
+        var client = mock(ReactiveExtensionClient.class);
+        var cm = new ConfigMap();
+        cm.setData(Map.of(
+            SystemSetting.ThemeRouteRules.GROUP,
+            "{\"disableThemePreview\":" + disableThemePreview + "}"
+        ));
+        when(client.fetch(ConfigMap.class, SystemSetting.SYSTEM_CONFIG)).thenReturn(Mono.just(cm));
+        ObjectProvider<ServerSecurityContextRepository> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(new WebSessionServerSecurityContextRepository());
+        return new WorktreeHostPolicy(roleService, client, provider);
+    }
 
     private ThemeWorktree buildReadyWorktree(String slug, Path dir) {
         var wt = new ThemeWorktree();
@@ -64,7 +93,7 @@ class WorktreeRoutingWebFilterTest {
         var settingsService = mock(WorktreeSettingsService.class);
         when(settingsService.getSettings()).thenReturn(Mono.just(WorktreePluginSettings.defaults()));
         var filter = new WorktreeRoutingWebFilter(
-            settingsService, new WorktreeHostPolicy(mock(RoleService.class)), registry, mock(ThemeContextBridge.class)
+            settingsService, createHostPolicy(mock(RoleService.class), false), registry, mock(ThemeContextBridge.class)
         );
         var settings = WorktreePluginSettings.defaults();
 
@@ -73,6 +102,7 @@ class WorktreeRoutingWebFilterTest {
                 .header("Host", "sub.localhost:8090")
                 .header(WorktreeRoutingWebFilter.HEADER_WORKTREE, "hdr")
                 .cookie(new HttpCookie(WorktreeRoutingWebFilter.COOKIE_WORKTREE, "ck"))
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         assertThat(filter.resolveWorktree(allThree, settings))
             .isPresent()
@@ -84,6 +114,7 @@ class WorktreeRoutingWebFilterTest {
             MockServerHttpRequest.get("http://sub.localhost:8090/")
                 .header("Host", "sub.localhost:8090")
                 .cookie(new HttpCookie(WorktreeRoutingWebFilter.COOKIE_WORKTREE, "ck"))
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         assertThat(filter.resolveWorktree(subAndCookie, settings))
             .isPresent()
@@ -106,13 +137,14 @@ class WorktreeRoutingWebFilterTest {
         when(bridge.isAvailable()).thenReturn(false);
 
         var filter = new WorktreeRoutingWebFilter(
-            settingsService, new WorktreeHostPolicy(mock(RoleService.class)), registry, bridge
+            settingsService, createHostPolicy(mock(RoleService.class), false), registry, bridge
         );
 
         // 1. Cookie switch redirect strips __wt parameter
         var switchExchange = MockServerWebExchange.from(
             MockServerHttpRequest.get("http://localhost:8090/posts?__wt=feat-a&page=2")
                 .header("Host", "localhost:8090")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         filter.filter(switchExchange, ex -> Mono.empty()).block();
         assertThat(switchExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FOUND);
@@ -131,6 +163,7 @@ class WorktreeRoutingWebFilterTest {
         var pageExchange = MockServerWebExchange.from(
             MockServerHttpRequest.get("http://feat-a.localhost:8090/about")
                 .header("Host", "feat-a.localhost:8090")
+                .remoteAddress(new InetSocketAddress("172.17.0.1", 54321))
         );
         filter.filter(pageExchange, chain).block();
         assertThat(captured.get()).isNotNull();
@@ -142,6 +175,7 @@ class WorktreeRoutingWebFilterTest {
         var assetExchange = MockServerWebExchange.from(
             MockServerHttpRequest.get("http://feat-a.localhost:8090/themes/theme-demo/assets/test.js")
                 .header("Host", "feat-a.localhost:8090")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         filter.filter(assetExchange, ex -> Mono.error(new AssertionError("Should not reach chain"))).block();
         assertThat(assetExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -156,6 +190,7 @@ class WorktreeRoutingWebFilterTest {
         var cleanExchange = MockServerWebExchange.from(
             MockServerHttpRequest.get("http://feat-a.localhost:8090/about")
                 .header("Host", "feat-a.localhost:8090")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         filter.filter(cleanExchange, chain).block();
         assertThat(captured.get().getAttributes().get(ThemeContextBridge.THEME_CONTEXT_CLASS_NAME)).isSameAs(fakeCtx);
@@ -165,6 +200,7 @@ class WorktreeRoutingWebFilterTest {
         var encodedAssetExchange = MockServerWebExchange.from(
             MockServerHttpRequest.method(HttpMethod.GET, URI.create("http://feat-a.localhost:8090/themes/theme-demo/assets/my%20script.js"))
                 .header("Host", "feat-a.localhost:8090")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         filter.filter(encodedAssetExchange, ex -> Mono.error(new AssertionError("Should serve encoded asset"))).block();
         assertThat(encodedAssetExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -187,13 +223,14 @@ class WorktreeRoutingWebFilterTest {
         var settingsService = mock(WorktreeSettingsService.class);
         when(settingsService.getSettings()).thenReturn(Mono.just(WorktreePluginSettings.defaults()));
         var filter = new WorktreeRoutingWebFilter(
-            settingsService, new WorktreeHostPolicy(mock(RoleService.class)), registry, mock(ThemeContextBridge.class)
+            settingsService, createHostPolicy(mock(RoleService.class), false), registry, mock(ThemeContextBridge.class)
         );
 
         // 1. Subdomain returns 503 with disabled header and does not reach chain
         var subExchange = MockServerWebExchange.from(
             MockServerHttpRequest.get("http://paused.localhost:8090/")
                 .header("Host", "paused.localhost:8090")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         filter.filter(subExchange, ex -> Mono.error(new AssertionError("Disabled subdomain must not reach chain"))).block();
         assertThat(subExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
@@ -205,6 +242,7 @@ class WorktreeRoutingWebFilterTest {
             MockServerHttpRequest.get("http://localhost:8090/")
                 .header("Host", "localhost:8090")
                 .header(WorktreeRoutingWebFilter.HEADER_WORKTREE, "paused")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         filter.filter(hdrExchange, ex -> Mono.error(new AssertionError("Disabled header must not reach chain"))).block();
         assertThat(hdrExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
@@ -214,6 +252,7 @@ class WorktreeRoutingWebFilterTest {
         var consoleExchange = MockServerWebExchange.from(
             MockServerHttpRequest.get("http://paused.localhost:8090/console/theme-worktree")
                 .header("Host", "paused.localhost:8090")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         filter.filter(consoleExchange, ex -> {
             consoleReached.set(true);
@@ -227,6 +266,7 @@ class WorktreeRoutingWebFilterTest {
             MockServerHttpRequest.get("http://localhost:8090/")
                 .header("Host", "localhost:8090")
                 .cookie(new HttpCookie(WorktreeRoutingWebFilter.COOKIE_WORKTREE, "paused"))
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
         );
         filter.filter(cookieExchange, ex -> {
             cookieFallbackReached.set(true);
@@ -236,5 +276,107 @@ class WorktreeRoutingWebFilterTest {
         var clearedCookie = cookieExchange.getResponse().getCookies().getFirst(WorktreeRoutingWebFilter.COOKIE_WORKTREE);
         assertThat(clearedCookie).isNotNull();
         assertThat(clearedCookie.getMaxAge().isZero()).isTrue();
+    }
+
+    @Test
+    void unauthorizedRequestDoesNotInjectThemeContextRewriteQueryOrServeAssets(@TempDir Path tempDir) throws IOException {
+        Path assetsDir = Files.createDirectories(tempDir.resolve("templates").resolve("assets"));
+        Files.writeString(assetsDir.resolve("secret.js"), "/*wt-only*/");
+
+        var registry = new WorktreeRegistry();
+        registry.replaceAll(List.of(buildReadyWorktree("feat-a", tempDir)));
+
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(WorktreePluginSettings.defaults()));
+        var bridge = mock(ThemeContextBridge.class);
+        when(bridge.isAvailable()).thenReturn(true);
+        when(bridge.buildActiveContext("wt-theme-demo-feat-a", tempDir.toAbsolutePath().normalize(), "wt-feat-a"))
+            .thenReturn(Optional.of(new Object()));
+
+        var filter = new WorktreeRoutingWebFilter(
+            settingsService, createHostPolicy(mock(RoleService.class), false), registry, bridge
+        );
+
+        // Forged localhost Host from public IP
+        AtomicReference<ServerWebExchange> captured = new AtomicReference<>();
+        var pageExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://feat-a.localhost:8090/about")
+                .header("Host", "feat-a.localhost:8090")
+                .remoteAddress(new InetSocketAddress("203.0.113.10", 54321))
+        );
+        filter.filter(pageExchange, ex -> {
+            captured.set(ex);
+            return Mono.empty();
+        }).block();
+
+        assertThat(captured.get()).isNotNull();
+        assertThat(captured.get().getAttributes().get(ResolvedWorktreeContext.ALLOWED_ATTR)).isEqualTo(Boolean.FALSE);
+        assertThat(captured.get().getAttributes().get(ThemeContextBridge.THEME_CONTEXT_CLASS_NAME)).isNull();
+        assertThat(captured.get().getRequest().getQueryParams().getFirst("preview-theme")).isNull();
+
+        // Worktree asset must NOT be served directly to unauthorized proxied-public client
+        AtomicReference<Boolean> chainCalled = new AtomicReference<>(false);
+        var assetExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://feat-a.localhost:8090/themes/theme-demo/assets/secret.js")
+                .header("Host", "feat-a.localhost:8090")
+                .header("X-Forwarded-For", "203.0.113.10, 172.17.0.1")
+                .remoteAddress(new InetSocketAddress("172.17.0.1", 54321))
+        );
+        filter.filter(assetExchange, ex -> {
+            chainCalled.set(true);
+            return Mono.empty();
+        }).block();
+        assertThat(chainCalled.get()).isTrue();
+        assertThat(assetExchange.getResponse().getHeaders().getFirst("X-Halo-Worktree-Served")).isNull();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void remoteAdminPreviewWorksWithSessionSecurityContext(@TempDir Path tempDir) {
+        var registry = new WorktreeRegistry();
+        registry.replaceAll(List.of(buildReadyWorktree("feat-a", tempDir)));
+
+        var settings = WorktreePluginSettings.defaults();
+        settings.getSecurity().setAllowRemoteAdminPreview(true);
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(settings));
+
+        var roleService = mock(RoleService.class);
+        when(roleService.contains(anyCollection(), eq(Set.of(WorktreeHostPolicy.PLUGIN_MANAGE_ROLE_NAME))))
+            .thenAnswer(inv -> Mono.just(((Collection<String>) inv.getArgument(0)).contains("wt-admin")));
+        when(roleService.contains(anyCollection(), eq(Set.of(WorktreeHostPolicy.THEME_MANAGE_ROLE_NAME))))
+            .thenReturn(Mono.just(false));
+
+        var bridge = mock(ThemeContextBridge.class);
+        Object fakeCtx = new Object();
+        when(bridge.isAvailable()).thenReturn(true);
+        when(bridge.buildActiveContext("wt-theme-demo-feat-a", tempDir.toAbsolutePath().normalize(), "wt-feat-a"))
+            .thenReturn(Optional.of(fakeCtx));
+
+        var filter = new WorktreeRoutingWebFilter(
+            settingsService, createHostPolicy(roleService, false), registry, bridge
+        );
+
+        var adminExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://blog.example.com/")
+                .header("Host", "blog.example.com")
+                .header(WorktreeRoutingWebFilter.HEADER_WORKTREE, "feat-a")
+                .remoteAddress(new InetSocketAddress("203.0.113.50", 54321))
+        );
+        var auth = new UsernamePasswordAuthenticationToken(
+            "alice", "n/a", List.of(new SimpleGrantedAuthority("ROLE_wt-admin")));
+        adminExchange.getSession().block().getAttributes()
+            .put(WebSessionServerSecurityContextRepository.DEFAULT_SPRING_SECURITY_CONTEXT_ATTR_NAME,
+                new SecurityContextImpl(auth));
+
+        AtomicReference<ServerWebExchange> captured = new AtomicReference<>();
+        filter.filter(adminExchange, ex -> {
+            captured.set(ex);
+            return Mono.empty();
+        }).block();
+
+        assertThat(captured.get()).isNotNull();
+        assertThat(captured.get().getAttributes().get(ResolvedWorktreeContext.ALLOWED_ATTR)).isEqualTo(Boolean.TRUE);
+        assertThat(captured.get().getAttributes().get(ThemeContextBridge.THEME_CONTEXT_CLASS_NAME)).isSameAs(fakeCtx);
     }
 }
