@@ -633,7 +633,7 @@ public class WorktreeManagerService {
                             return FileVisitResult.SKIP_SUBTREE;
                         }
                         String name = normDir.getFileName() != null ? normDir.getFileName().toString() : "";
-                        if (name.equals("node_modules") || name.equals(".git") || name.equals("build")
+                        if (name.startsWith(".") || name.equals("node_modules") || name.equals("build")
                             || name.equals("dist") || name.equals("templates")) {
                             return FileVisitResult.SKIP_SUBTREE;
                         }

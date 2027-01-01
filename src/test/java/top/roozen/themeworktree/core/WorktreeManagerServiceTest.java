@@ -267,4 +267,63 @@ class WorktreeManagerServiceTest {
         assertThat(reloadResult.succeeded()).isEqualTo(1);
         assertThat(reloadResult.failed()).isZero();
     }
+
+    @Test
+    void scanSkipsHiddenSubdirectories(@TempDir Path tempDir) throws IOException {
+        Path root = Files.createDirectories(tempDir.resolve(".worktrees-root"));
+        String manifest = """
+            metadata:
+              name: theme-demo
+            spec:
+              displayName: Demo
+              version: 1.0.0
+            """;
+
+        Path validWt = Files.createDirectories(root.resolve("repo").resolve("feat-a"));
+        Files.createDirectories(validWt.resolve("templates"));
+        Files.writeString(validWt.resolve("theme.yaml"), manifest);
+
+        Path hiddenStagingWt = Files.createDirectories(root.resolve(".staging-tmp").resolve("temp-wt"));
+        Files.createDirectories(hiddenStagingWt.resolve("templates"));
+        Files.writeString(hiddenStagingWt.resolve("theme.yaml"), manifest);
+
+        var settings = WorktreePluginSettings.defaults();
+        var scanRoot = new WorktreePluginSettings.ScanRoot();
+        scanRoot.setPath(root.toString());
+        scanRoot.setMaxDepth(2);
+        settings.getBasic().setScanRoots(List.of(scanRoot));
+
+        var client = mock(ReactiveExtensionClient.class);
+        var settingsService = mock(WorktreeSettingsService.class);
+        var overlayManager = mock(WorktreeOverlayManager.class);
+        var mirrorService = mock(ConfigMapMirrorService.class);
+        var registry = new WorktreeRegistry();
+
+        when(settingsService.getSettings()).thenReturn(Mono.just(settings));
+        when(overlayManager.getThemesRoot()).thenReturn(tempDir.resolve("themes"));
+        when(client.listAll(any(Class.class), any(ListOptions.class), any(Sort.class)))
+            .thenAnswer(inv -> {
+                Class<?> type = inv.getArgument(0);
+                if (type.equals(Theme.class)) return Flux.just(baseTheme());
+                return Flux.empty();
+            });
+        when(client.create(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(client.update(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(overlayManager.ensureOverlayAndShadowTheme(any(ThemeWorktree.class), any(Theme.class), any(Boolean.class)))
+            .thenReturn(Mono.just(new WorktreeOverlayManager.OverlayResult(
+                "wt-theme-demo-feat-a", "wt-theme-demo-feat-a-setting", "wt-theme-demo-feat-a-config",
+                true, false, null, "1.0.0-wt-feat-a"
+            )));
+        when(mirrorService.mirrorBaseToShadow(any(ThemeWorktree.class))).thenReturn(Mono.just(true));
+
+        var service = new WorktreeManagerService(client, settingsService, overlayManager, mirrorService, registry);
+        var result = service.scanAllRoots().block();
+
+        assertThat(result).isNotNull();
+        assertThat(result.discovered()).isEqualTo(1);
+        assertThat(result.created()).isEqualTo(1);
+        assertThat(result.errors()).isEmpty();
+        assertThat(registry.findRoutableBySlug("feat-a")).isPresent();
+        assertThat(registry.findRoutableBySlug("temp-wt")).isEmpty();
+    }
 }
