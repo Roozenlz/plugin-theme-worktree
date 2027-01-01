@@ -1,0 +1,177 @@
+package top.roozen.themeworktree.web;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.http.HttpCookie;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.web.server.ServerWebExchange;
+import org.springframework.web.server.WebFilterChain;
+import reactor.core.publisher.Mono;
+import run.halo.app.core.user.service.RoleService;
+import run.halo.app.extension.Metadata;
+import run.halo.app.theme.router.ModelConst;
+import top.roozen.themeworktree.config.WorktreePluginSettings;
+import top.roozen.themeworktree.config.WorktreeSettingsService;
+import top.roozen.themeworktree.core.ThemeContextBridge;
+import top.roozen.themeworktree.core.WorktreeHostPolicy;
+import top.roozen.themeworktree.core.WorktreeRegistry;
+import top.roozen.themeworktree.extension.ThemeWorktree;
+
+class WorktreeRoutingWebFilterTest {
+
+    private ThemeWorktree buildReadyWorktree(String slug, Path dir) {
+        var wt = new ThemeWorktree();
+        var meta = new Metadata();
+        meta.setName("wt-theme-demo-" + slug);
+        wt.setMetadata(meta);
+        var spec = new ThemeWorktree.Spec();
+        spec.setSlug(slug);
+        spec.setBaseThemeName("theme-demo");
+        spec.setWorktreePath(dir.toString());
+        spec.setEnabled(true);
+        spec.setUiPluginOverride(true);
+        wt.setSpec(spec);
+        var status = new ThemeWorktree.Status();
+        status.setShadowThemeName("wt-theme-demo-" + slug);
+        status.setPhase(ThemeWorktree.Phase.READY);
+        status.setHasTemplates(true);
+        wt.setStatus(status);
+        return wt;
+    }
+
+    @Test
+    void respectsPriorityHeaderOverSubdomainOverCookie(@TempDir Path tempDir) {
+        var registry = new WorktreeRegistry();
+        registry.replaceAll(List.of(
+            buildReadyWorktree("hdr", tempDir),
+            buildReadyWorktree("sub", tempDir),
+            buildReadyWorktree("ck", tempDir)
+        ));
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(WorktreePluginSettings.defaults()));
+        var filter = new WorktreeRoutingWebFilter(
+            settingsService, new WorktreeHostPolicy(mock(RoleService.class)), registry, mock(ThemeContextBridge.class)
+        );
+        var settings = WorktreePluginSettings.defaults();
+
+        var allThree = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://sub.localhost:8090/")
+                .header("Host", "sub.localhost:8090")
+                .header(WorktreeRoutingWebFilter.HEADER_WORKTREE, "hdr")
+                .cookie(new HttpCookie(WorktreeRoutingWebFilter.COOKIE_WORKTREE, "ck"))
+        );
+        assertThat(filter.resolveWorktree(allThree, settings))
+            .isPresent()
+            .get()
+            .extracting(ResolvedWorktreeContext::source, c -> c.worktree().slug())
+            .containsExactly(ResolvedWorktreeContext.MatchSource.HEADER, "hdr");
+
+        var subAndCookie = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://sub.localhost:8090/")
+                .header("Host", "sub.localhost:8090")
+                .cookie(new HttpCookie(WorktreeRoutingWebFilter.COOKIE_WORKTREE, "ck"))
+        );
+        assertThat(filter.resolveWorktree(subAndCookie, settings))
+            .isPresent()
+            .get()
+            .extracting(ResolvedWorktreeContext::source, c -> c.worktree().slug())
+            .containsExactly(ResolvedWorktreeContext.MatchSource.SUBDOMAIN, "sub");
+    }
+
+    @Test
+    void servesCookieSwitchRedirectAndFallsBackToPreviewThemeParam(@TempDir Path tempDir) throws IOException {
+        Path assetsDir = Files.createDirectories(tempDir.resolve("templates").resolve("assets"));
+        Files.writeString(assetsDir.resolve("test.js"), "/*wt*/");
+
+        var registry = new WorktreeRegistry();
+        registry.replaceAll(List.of(buildReadyWorktree("feat-a", tempDir)));
+
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(WorktreePluginSettings.defaults()));
+        var bridge = mock(ThemeContextBridge.class);
+        when(bridge.isAvailable()).thenReturn(false);
+
+        var filter = new WorktreeRoutingWebFilter(
+            settingsService, new WorktreeHostPolicy(mock(RoleService.class)), registry, bridge
+        );
+
+        // 1. Cookie switch redirect strips __wt parameter
+        var switchExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://localhost:8090/posts?__wt=feat-a&page=2")
+                .header("Host", "localhost:8090")
+        );
+        filter.filter(switchExchange, ex -> Mono.empty()).block();
+        assertThat(switchExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.FOUND);
+        assertThat(switchExchange.getResponse().getHeaders().getFirst("Location")).isEqualTo("/posts?page=2");
+        assertThat(switchExchange.getResponse().getCookies().getFirst(WorktreeRoutingWebFilter.COOKIE_WORKTREE))
+            .isNotNull()
+            .extracting(HttpCookie::getValue)
+            .isEqualTo("feat-a");
+
+        // 2. HTML request falls back to preview-theme param and disables cache
+        AtomicReference<ServerWebExchange> captured = new AtomicReference<>();
+        WebFilterChain chain = ex -> {
+            captured.set(ex);
+            return Mono.empty();
+        };
+        var pageExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://feat-a.localhost:8090/about")
+                .header("Host", "feat-a.localhost:8090")
+        );
+        filter.filter(pageExchange, chain).block();
+        assertThat(captured.get()).isNotNull();
+        assertThat(captured.get().getAttributes().get(ModelConst.NO_CACHE)).isEqualTo(Boolean.TRUE);
+        assertThat(captured.get().getRequest().getQueryParams().getFirst("preview-theme"))
+            .isEqualTo("wt-theme-demo-feat-a");
+
+        // 3. Static asset interception serves file directly from worktree
+        var assetExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://feat-a.localhost:8090/themes/theme-demo/assets/test.js")
+                .header("Host", "feat-a.localhost:8090")
+        );
+        filter.filter(assetExchange, ex -> Mono.error(new AssertionError("Should not reach chain"))).block();
+        assertThat(assetExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(assetExchange.getResponse().getHeaders().getFirst("X-Halo-Worktree-Served")).isEqualTo("true");
+        assertThat(assetExchange.getResponse().getBodyAsString().block()).isEqualTo("/*wt*/");
+
+        // 4. Clean URL reflection branch injects ThemeContext when bridge is available
+        Object fakeCtx = new Object();
+        when(bridge.isAvailable()).thenReturn(true);
+        when(bridge.buildActiveContext("wt-theme-demo-feat-a", tempDir.toAbsolutePath().normalize(), "wt-feat-a"))
+            .thenReturn(Optional.of(fakeCtx));
+        var cleanExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://feat-a.localhost:8090/about")
+                .header("Host", "feat-a.localhost:8090")
+        );
+        filter.filter(cleanExchange, chain).block();
+        assertThat(captured.get().getAttributes().get(ThemeContextBridge.THEME_CONTEXT_CLASS_NAME)).isSameAs(fakeCtx);
+
+        // 5. URL-encoded asset filename serves cleanly; encoded traversal (%2e%2e) is rejected
+        Files.writeString(assetsDir.resolve("my script.js"), "/*encoded*/");
+        var encodedAssetExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.method(HttpMethod.GET, URI.create("http://feat-a.localhost:8090/themes/theme-demo/assets/my%20script.js"))
+                .header("Host", "feat-a.localhost:8090")
+        );
+        filter.filter(encodedAssetExchange, ex -> Mono.error(new AssertionError("Should serve encoded asset"))).block();
+        assertThat(encodedAssetExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(encodedAssetExchange.getResponse().getBodyAsString().block()).isEqualTo("/*encoded*/");
+
+        assertThat(WorktreeRoutingWebFilter.decodeRelativePath("%2e%2e/secret.txt")).isNull();
+        assertThat(WorktreeRoutingWebFilter.decodeRelativePath("foo%00bar.js")).isNull();
+        assertThat(WorktreeRoutingWebFilter.decodeRelativePath("my%20script.js")).isEqualTo("my script.js");
+    }
+}

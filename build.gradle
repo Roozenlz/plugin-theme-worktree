@@ -1,0 +1,118 @@
+plugins {
+    id 'java'
+    id "io.freefair.lombok" version "9.2.0"
+    id "run.halo.plugin.devtools" version "0.6.2"
+}
+
+group 'top.roozen.themeworktree'
+
+repositories {
+    mavenCentral()
+    maven { url 'https://s01.oss.sonatype.org/content/repositories/releases' }
+    maven { url 'https://repo.spring.io/milestone' }
+}
+
+dependencies {
+    implementation platform('run.halo.tools.platform:plugin:2.28.0')
+    compileOnly 'run.halo.app:api'
+    compileOnly 'org.yaml:snakeyaml'
+
+    testImplementation 'run.halo.app:api'
+    testImplementation 'org.yaml:snakeyaml'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+processResources {
+    filesMatching('plugin.yaml') {
+        expand(version: project.version.toString())
+    }
+}
+
+def syncPluginComponentsIdxForDev = tasks.register('syncPluginComponentsIdxForDev', Copy) {
+    dependsOn tasks.named('generatePluginComponentsIdx')
+    mustRunAfter tasks.named('processResources')
+    from layout.buildDirectory.file('tmp/META-INF/plugin-components.idx')
+    into layout.buildDirectory.dir('resources/main/META-INF')
+}
+tasks.named('generatePluginComponentsIdx') {
+    dependsOn tasks.named('compileJava')
+    notCompatibleWithConfigurationCache('This task invokes "Task.project" at execution time, which is not supported with configuration cache.')
+}
+tasks.named('classes') {
+    dependsOn syncPluginComponentsIdxForDev
+    dependsOn tasks.named('copyDevRuntimeLibs')
+}
+
+def pnpmCommandPrefix = org.gradle.internal.os.OperatingSystem.current().isWindows() ? ['cmd.exe', '/c', 'pnpm'] : ['pnpm']
+
+tasks.register('uiPnpmInstall', Exec) {
+    group = 'build'
+    description = 'Installs Console UI dependencies with pnpm.'
+    workingDir layout.projectDirectory.dir('ui').asFile
+    commandLine pnpmCommandPrefix + ['install']
+    inputs.files(layout.projectDirectory.file('ui/package.json'), layout.projectDirectory.file('ui/pnpm-lock.yaml'))
+    outputs.dir layout.projectDirectory.dir('ui/node_modules')
+}
+
+tasks.register('uiFrontendBuild', Exec) {
+    group = 'build'
+    description = 'Builds the Console UI bundle with Vite.'
+    workingDir layout.projectDirectory.dir('ui').asFile
+    dependsOn tasks.named('uiPnpmInstall')
+    commandLine pnpmCommandPrefix + ['run', 'build']
+    inputs.dir layout.projectDirectory.dir('ui/src')
+    inputs.files(
+        layout.projectDirectory.file('ui/package.json'),
+        layout.projectDirectory.file('ui/vite.config.ts'),
+        layout.projectDirectory.file('ui/tsconfig.json')
+    )
+    outputs.dir layout.projectDirectory.dir('ui/build/dist')
+}
+
+tasks.register('processUiResources', Sync) {
+    from layout.projectDirectory.dir('ui/build/dist')
+    into layout.buildDirectory.dir('resources/main/console')
+    dependsOn tasks.named('uiFrontendBuild')
+    mustRunAfter tasks.named('processResources')
+}
+
+tasks.named('classes') {
+    dependsOn tasks.named('processUiResources')
+}
+
+tasks.register('copyDevRuntimeLibs', Copy) {
+    from({ configurations.runtimeClasspath.filter { it.isFile() && it.name.endsWith('.jar') } })
+    into layout.buildDirectory.dir('dev-libs')
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = "UTF-8"
+    options.release = 21
+}
+
+halo {
+    version = '2.28'
+    superAdminUsername = 'admin'
+    superAdminPassword = System.getenv('HALO_DEV_PASSWORD') ?: (findProperty('haloPassword') ?: 'admin')
+    externalUrl = 'http://localhost:8090'
+    docker {
+        url = org.gradle.internal.os.OperatingSystem.current().isWindows() ? 'npipe:////./pipe/docker_engine' : 'unix:///var/run/docker.sock'
+        apiVersion = '1.42'
+    }
+    port = 8090
+    debug = true
+    debugPort = 5005
+    containerName = 'halo-dev'
+    suspend = false
+}

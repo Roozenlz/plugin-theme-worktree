@@ -1,0 +1,22 @@
+apiVersion: plugin.halo.run/v1alpha1
+kind: Plugin
+metadata:
+  name: plugin-theme-worktree
+spec:
+  enabled: true
+  version: ${version}
+  requires: ">=2.28.0"
+  author:
+    name: Roozen
+    website: https://roozen.top
+  logo: logo.svg
+  settingName: plugin-theme-worktree-settings
+  configMapName: plugin-theme-worktree-configmap
+  homepage: https://github.com/Roozenlz/plugin-theme-worktree
+  repo: https://github.com/Roozenlz/plugin-theme-worktree
+  issues: https://github.com/Roozenlz/plugin-theme-worktree/issues
+  displayName: "Theme Worktree"
+  description: "在单个 Halo 开发实例中通过多 Worktree 并行预览与调试主题"
+  license:
+    - name: "MIT"
+      url: "https://github.com/Roozenlz/plugin-theme-worktree/blob/main/LICENSE"

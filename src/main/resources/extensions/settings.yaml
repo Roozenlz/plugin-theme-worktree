@@ -1,0 +1,154 @@
+apiVersion: v1alpha1
+kind: Setting
+metadata:
+  name: plugin-theme-worktree-settings
+spec:
+  forms:
+    - group: basic
+      label: 基础设置
+      formSchema:
+        - $formkit: checkbox
+          name: enabled
+          id: enabled
+          key: enabled
+          label: 启用 Worktree 开发路由
+          value: true
+          on-value: true
+          off-value: false
+          help: 关闭后暂停所有前台路由拦截与悬浮切换胶囊，但保留已登记记录。
+        - $formkit: array
+          name: scanRoots
+          id: scanRoots
+          key: scanRoots
+          label: 容器内扫描根目录
+          value:
+            - path: /root/worktrees
+              maxDepth: 2
+          help: Docker 容器内挂载的 worktree 父目录（建议以只读 :ro 方式挂载）。插件仅扫描与登记位于这些目录内的主题工作树。
+          children:
+            - $formkit: text
+              name: path
+              label: 目录路径
+              validation: required
+              placeholder: /root/worktrees
+            - $formkit: number
+              name: maxDepth
+              label: 最大扫描深度
+              value: 2
+              min: 1
+              max: 5
+        - $formkit: checkbox
+          name: autoScanOnStart
+          id: autoScanOnStart
+          key: autoScanOnStart
+          label: 启动时自动扫描
+          value: true
+          on-value: true
+          off-value: false
+          help: 插件启动后自动扫描一次根目录并重建影子主题覆盖层。
+        - $formkit: number
+          name: autoScanIntervalSeconds
+          id: autoScanIntervalSeconds
+          key: autoScanIntervalSeconds
+          label: 定时自动扫描间隔（秒）
+          value: 0
+          min: 0
+          max: 3600
+          help: 设为 0 表示禁用定时扫描（仅在启动时或手动点击刷新时扫描）。
+        - $formkit: checkbox
+          name: autoCleanupMissing
+          id: autoCleanupMissing
+          key: autoCleanupMissing
+          label: 扫描时自动清理缺失目录记录
+          value: false
+          on-value: true
+          off-value: false
+          help: 开启后，目录被删除时下次扫描会自动移除其记录与影子主题；关闭则仅清理影子主题并保留缺失标记。
+    - group: routing
+      label: 路由与体验
+      formSchema:
+        - $formkit: checkbox
+          name: enableSubdomainRouting
+          id: enableSubdomainRouting
+          key: enableSubdomainRouting
+          label: 启用子域名路由（<slug>.localhost）
+          value: true
+          on-value: true
+          off-value: false
+          help: 支持多浏览器标签页同时并行预览不同 worktree（如 http://feat-a.localhost:8090/）。
+        - $formkit: checkbox
+          name: enableCookieRouting
+          id: enableCookieRouting
+          key: enableCookieRouting
+          label: 启用 Cookie 路由（?__wt=<slug>）
+          value: true
+          on-value: true
+          off-value: false
+          help: 在原域名（localhost:8090）下通过 ?__wt=<slug> 写入 Cookie 并 302 清除参数；?__wt=__clear__ 返回主主题。
+        - $formkit: checkbox
+          name: enableHeaderRouting
+          id: enableHeaderRouting
+          key: enableHeaderRouting
+          label: 启用请求头路由（X-Halo-Worktree）
+          value: true
+          on-value: true
+          off-value: false
+          help: 方便 curl、验收脚本或 Agent 通过请求头指定目标 worktree，优先级最高。
+        - $formkit: checkbox
+          name: enableCleanUrlReflection
+          id: enableCleanUrlReflection
+          key: enableCleanUrlReflection
+          label: 尝试隐藏 URL 中的 ?preview-theme 参数
+          value: true
+          on-value: true
+          off-value: false
+          help: 通过反射调用 Halo ThemeContext.builder() 保持站内链接干净；若未来 Halo 版本不兼容将自动降级为 ?preview-theme 转发。
+        - $formkit: checkbox
+          name: enableUiPluginRouting
+          id: enableUiPluginRouting
+          key: enableUiPluginRouting
+          label: 按请求拦截主题 ui-plugin/assets
+          value: true
+          on-value: true
+          off-value: false
+          help: 影子主题默认不挂载 ui-plugin 目录以避免重复工作台；开启后若目标 worktree 存在 ui-plugin/dist 则优先返回其构建产物。
+        - $formkit: checkbox
+          name: enableFrontendWidget
+          id: enableFrontendWidget
+          key: enableFrontendWidget
+          label: 显示前台悬浮切换胶囊
+          value: true
+          on-value: true
+          off-value: false
+          help: 通过 Shadow DOM 注入轻量切换栏，显示当前 worktree 与来源，支持一键切换与返回主主题。
+    - group: security
+      label: 安全边界
+      formSchema:
+        - $formkit: checkbox
+          name: allowLocalhostAnonymous
+          id: allowLocalhostAnonymous
+          key: allowLocalhostAnonymous
+          label: 允许本地回环免登预览
+          value: true
+          on-value: true
+          off-value: false
+          help: 允许 localhost / *.localhost / 127.0.0.1 / [::1] 免登录使用 worktree 路由与悬浮胶囊。
+        - $formkit: checkbox
+          name: allowRemoteAdminPreview
+          id: allowRemoteAdminPreview
+          key: allowRemoteAdminPreview
+          label: 允许非本地域名下管理员预览
+          value: false
+          on-value: true
+          off-value: false
+          help: 默认关闭（Fail-Closed）。开启后仅已登录且拥有 plugin:theme-worktree:manage 权限的管理员可在非本地域名预览。
+        - $formkit: textarea
+          name: extraAllowedHosts
+          id: extraAllowedHosts
+          key: extraAllowedHosts
+          label: 额外允许的 Host 白名单
+          rows: 3
+          placeholder: |
+            192.168.1.10
+            *.dev.local
+          help: 每行一个主机名（不含协议和端口，支持 *. 前缀通配），例如局域网测试地址。

@@ -1,0 +1,17 @@
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-theme-worktree-manage
+  labels:
+    halo.run/role-template: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "Theme Worktree"
+    rbac.authorization.halo.run/display-name: "Theme Worktree 管理"
+    rbac.authorization.halo.run/ui-permissions: '["plugin:theme-worktree:manage"]'
+rules:
+  - apiGroups: [ "console.api.worktree.roozen.top" ]
+    resources: [ "worktrees", "worktrees/scan", "worktrees/reload", "worktrees/reload-all", "worktrees/sync-config", "worktrees/sync-config-all", "worktrees/cleanup", "themes" ]
+    verbs: [ "get", "list", "create", "update", "delete" ]
+  - apiGroups: [ "worktree.roozen.top" ]
+    resources: [ "themeworktrees" ]
+    verbs: [ "get", "list", "create", "update", "delete" ]

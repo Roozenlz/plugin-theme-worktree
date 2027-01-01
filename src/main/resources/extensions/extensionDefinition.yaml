@@ -1,0 +1,19 @@
+apiVersion: plugin.halo.run/v1alpha1
+kind: ExtensionDefinition
+metadata:
+  name: theme-worktree-routing-webfilter
+spec:
+  extensionPointName: additional-webfilter
+  className: top.roozen.themeworktree.web.WorktreeRoutingWebFilter
+  displayName: "Theme Worktree Routing Filter"
+  description: "按请求头 / 子域名 / Cookie 将前台页面与主题静态资源动态路由至对应 Worktree。"
+---
+apiVersion: plugin.halo.run/v1alpha1
+kind: ExtensionDefinition
+metadata:
+  name: theme-worktree-switcher-footer
+spec:
+  extensionPointName: template-footer-processor
+  className: top.roozen.themeworktree.web.WorktreeSwitcherFooterProcessor
+  displayName: "Theme Worktree Switcher Footer"
+  description: "在前台页面通过 Shadow DOM 注入轻量 Worktree 切换胶囊。"
