@@ -260,6 +260,7 @@ node .agents/skills/halo-theme-worktree/scripts/worktree.mjs cleanup --json
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/worktrees` | 查询全部已登记 worktree、已安装主主题列表、`themesRoot` 及 `cleanUrlAvailable` |
+| `GET` | `/worktrees/browse` | 浏览 `scanRoots` 允许范围内的子目录并识别有效主题（供手动登记弹窗使用） |
 | `POST` | `/worktrees/scan` | 扫描配置根目录并协调记录与影子主题 |
 | `POST` | `/worktrees` | 手动登记单个 worktree（必须位于 `scanRoots` 内） |
 | `PUT` | `/worktrees/{name}` | 更新 `slug` / 显示名 / 配置模式 / 开关 |

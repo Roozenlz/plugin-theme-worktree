@@ -26,6 +26,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import run.halo.app.core.extension.Theme;
+import run.halo.app.extension.Extension;
 import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
@@ -54,6 +55,26 @@ public class WorktreeManagerService {
     public record BatchResult(int total, int succeeded, int failed, List<String> errors) {
     }
 
+    public record BrowseEntry(
+        String name,
+        String path,
+        boolean hasThemeYaml,
+        String baseThemeName,
+        boolean hasTemplates,
+        boolean alreadyRegistered,
+        boolean hasChildren
+    ) {
+    }
+
+    public record BrowseResult(
+        String currentPath,
+        String rootPath,
+        String parentPath,
+        List<String> roots,
+        List<BrowseEntry> entries
+    ) {
+    }
+
     public record RegisterRequest(
         String worktreePath,
         String slug,
@@ -77,13 +98,19 @@ public class WorktreeManagerService {
         return scanning.get();
     }
 
+    private static boolean isNotDeleted(Extension ext) {
+        return ext != null && (ext.getMetadata() == null || ext.getMetadata().getDeletionTimestamp() == null);
+    }
+
     public Mono<List<ThemeWorktree>> listAll() {
         return client.listAll(ThemeWorktree.class, ListOptions.builder().build(), Sort.by("metadata.name"))
+            .filter(WorktreeManagerService::isNotDeleted)
             .collectList();
     }
 
     public Mono<List<String>> listBaseThemeNames() {
         return client.listAll(Theme.class, ListOptions.builder().build(), Sort.by("metadata.name"))
+            .filter(WorktreeManagerService::isNotDeleted)
             .filter(t -> !WorktreeOverlayManager.isManagedShadow(t))
             .map(t -> t.getMetadata().getName())
             .collectList();
@@ -289,6 +316,125 @@ public class WorktreeManagerService {
                 new ScanResult(discovered.size(), counters[0], counters[1], counters[2], errors)));
     }
 
+    public Mono<BrowseResult> browseDirectories(String requestedPath) {
+        return Mono.zip(settingsService.getSettings(), listAll())
+            .flatMap(tuple -> {
+                List<WorktreePluginSettings.ScanRoot> scanRoots = tuple.getT1().getBasic().effectiveScanRoots();
+                List<String> rootStrings = scanRoots.stream()
+                    .filter(r -> r != null && StringUtils.isNotBlank(r.getPath()))
+                    .map(r -> normalizePathString(r.getPath().trim()))
+                    .distinct()
+                    .toList();
+
+                if (rootStrings.isEmpty()) {
+                    return Mono.error(new IllegalArgumentException("未配置任何扫描根目录"));
+                }
+
+                Set<String> registeredPaths = tuple.getT2().stream()
+                    .filter(w -> w.getSpec() != null && StringUtils.isNotBlank(w.getSpec().getWorktreePath()))
+                    .map(w -> normalizePathString(w.getSpec().getWorktreePath()))
+                    .collect(Collectors.toSet());
+
+                Path themesRoot = overlayManager.getThemesRoot().toAbsolutePath().normalize();
+
+                return Mono.fromCallable(() -> listBrowseEntries(requestedPath, scanRoots, rootStrings, registeredPaths, themesRoot))
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .timeout(IO_TIMEOUT);
+            });
+    }
+
+    private BrowseResult listBrowseEntries(
+        String requestedPath,
+        List<WorktreePluginSettings.ScanRoot> scanRoots,
+        List<String> rootStrings,
+        Set<String> registeredPaths,
+        Path themesRoot
+    ) throws IOException {
+        Path currentDir;
+        if (StringUtils.isBlank(requestedPath)) {
+            String initialRoot = rootStrings.stream()
+                .filter(r -> Files.isDirectory(Path.of(r)))
+                .findFirst()
+                .orElse(rootStrings.get(0));
+            currentDir = Path.of(initialRoot).toAbsolutePath().normalize();
+        } else {
+            if (!WorktreePathSecurity.isWithinAllowedRoots(requestedPath, scanRoots)) {
+                throw new IllegalArgumentException("路径不在允许的扫描根目录内");
+            }
+            currentDir = Path.of(requestedPath.trim()).toAbsolutePath().normalize();
+        }
+
+        String matchedRoot = rootStrings.stream()
+            .filter(r -> currentDir.startsWith(Path.of(r).toAbsolutePath().normalize()))
+            .findFirst()
+            .orElse(rootStrings.get(0));
+        Path rootPathObj = Path.of(matchedRoot).toAbsolutePath().normalize();
+        String parentPath = currentDir.equals(rootPathObj) || currentDir.getParent() == null
+            ? null
+            : currentDir.getParent().toAbsolutePath().normalize().toString();
+
+        if (!Files.isDirectory(currentDir)) {
+            return new BrowseResult(currentDir.toString(), matchedRoot, parentPath, rootStrings, List.of());
+        }
+
+        List<BrowseEntry> entries = new ArrayList<>();
+        try (var stream = Files.list(currentDir)) {
+            List<Path> children = stream
+                .filter(Files::isDirectory)
+                .map(p -> p.toAbsolutePath().normalize())
+                .filter(p -> !p.startsWith(themesRoot))
+                .filter(p -> {
+                    String name = p.getFileName() != null ? p.getFileName().toString() : "";
+                    return !name.isEmpty()
+                        && !name.startsWith(".")
+                        && !name.equals("node_modules")
+                        && !name.equals("build")
+                        && !name.equals("dist")
+                        && !name.equals("templates")
+                        && !name.equals("ui-plugin");
+                })
+                .toList();
+
+            for (Path child : children) {
+                String name = child.getFileName().toString();
+                var metaOpt = metadataParser.parse(child);
+                boolean hasThemeYaml = metaOpt.isPresent();
+                String baseThemeName = metaOpt.map(WorktreeMetadataParser.ThemeMetadata::baseThemeName).orElse(null);
+                boolean hasTemplates = metaOpt.map(WorktreeMetadataParser.ThemeMetadata::hasTemplates).orElse(false);
+                boolean alreadyRegistered = registeredPaths.contains(child.toString());
+                boolean hasChildren = false;
+                if (!hasThemeYaml) {
+                    try (var sub = Files.list(child)) {
+                        hasChildren = sub.filter(Files::isDirectory).anyMatch(p -> {
+                            String sn = p.getFileName() != null ? p.getFileName().toString() : "";
+                            return !sn.startsWith(".");
+                        });
+                    } catch (IOException ignored) {
+                        hasChildren = false;
+                    }
+                }
+                entries.add(new BrowseEntry(
+                    name,
+                    child.toString(),
+                    hasThemeYaml,
+                    baseThemeName,
+                    hasTemplates,
+                    alreadyRegistered,
+                    hasChildren
+                ));
+            }
+        }
+
+        entries.sort((a, b) -> {
+            if (a.hasThemeYaml() != b.hasThemeYaml()) {
+                return a.hasThemeYaml() ? -1 : 1;
+            }
+            return a.name().compareToIgnoreCase(b.name());
+        });
+
+        return new BrowseResult(currentDir.toString(), matchedRoot, parentPath, rootStrings, entries);
+    }
+
     public Mono<ThemeWorktree> registerManual(RegisterRequest req) {
         if (req == null || StringUtils.isBlank(req.worktreePath())) {
             return Mono.error(new IllegalArgumentException("worktreePath 不能为空"));
@@ -375,6 +521,7 @@ public class WorktreeManagerService {
 
     public Mono<ThemeWorktree> update(String name, UpdateRequest req) {
         return client.fetch(ThemeWorktree.class, name)
+            .filter(WorktreeManagerService::isNotDeleted)
             .flatMap(wt -> Mono.zip(loadInstalledBaseThemes(), listAll())
                 .flatMap(tuple -> {
                     Map<String, Theme> baseThemes = tuple.getT1();
@@ -438,6 +585,7 @@ public class WorktreeManagerService {
 
     public Mono<Boolean> delete(String name) {
         return client.fetch(ThemeWorktree.class, name)
+            .filter(WorktreeManagerService::isNotDeleted)
             .flatMap(wt -> {
                 String shadowName = wt.getStatus() != null ? wt.getStatus().getShadowThemeName() : null;
                 return overlayManager.cleanupShadowTheme(shadowName)
@@ -450,6 +598,7 @@ public class WorktreeManagerService {
 
     public Mono<ThemeWorktree> reload(String name) {
         return client.fetch(ThemeWorktree.class, name)
+            .filter(WorktreeManagerService::isNotDeleted)
             .flatMap(wt -> loadInstalledBaseThemes()
                 .flatMap(baseThemes -> {
                     trackBaseConfigMaps(baseThemes);
@@ -465,6 +614,7 @@ public class WorktreeManagerService {
 
     public Mono<ThemeWorktree> syncConfig(String name) {
         return client.fetch(ThemeWorktree.class, name)
+            .filter(WorktreeManagerService::isNotDeleted)
             .flatMap(wt -> mirrorService.mirrorBaseToShadow(wt)
                 .flatMap(updated -> {
                     var status = wt.getStatus() != null ? wt.getStatus() : new ThemeWorktree.Status();
@@ -596,6 +746,7 @@ public class WorktreeManagerService {
 
     private Mono<Map<String, Theme>> loadInstalledBaseThemes() {
         return client.listAll(Theme.class, ListOptions.builder().build(), Sort.unsorted())
+            .filter(WorktreeManagerService::isNotDeleted)
             .filter(t -> !WorktreeOverlayManager.isManagedShadow(t))
             .collectMap(t -> t.getMetadata().getName(), t -> t, LinkedHashMap::new);
     }

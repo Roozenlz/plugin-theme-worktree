@@ -174,4 +174,67 @@ class WorktreeRoutingWebFilterTest {
         assertThat(WorktreeRoutingWebFilter.decodeRelativePath("foo%00bar.js")).isNull();
         assertThat(WorktreeRoutingWebFilter.decodeRelativePath("my%20script.js")).isEqualTo("my script.js");
     }
+
+    @Test
+    void disabledWorktreeBlocksSubdomainAndHeaderAndClearsCookie(@TempDir Path tempDir) {
+        var disabled = buildReadyWorktree("paused", tempDir);
+        disabled.getSpec().setEnabled(false);
+        disabled.getStatus().setShadowThemeName(null);
+
+        var registry = new WorktreeRegistry();
+        registry.replaceAll(List.of(disabled));
+
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(WorktreePluginSettings.defaults()));
+        var filter = new WorktreeRoutingWebFilter(
+            settingsService, new WorktreeHostPolicy(mock(RoleService.class)), registry, mock(ThemeContextBridge.class)
+        );
+
+        // 1. Subdomain returns 503 with disabled header and does not reach chain
+        var subExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://paused.localhost:8090/")
+                .header("Host", "paused.localhost:8090")
+        );
+        filter.filter(subExchange, ex -> Mono.error(new AssertionError("Disabled subdomain must not reach chain"))).block();
+        assertThat(subExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(subExchange.getResponse().getHeaders().getFirst("X-Halo-Worktree-Disabled")).isEqualTo("true");
+        assertThat(subExchange.getResponse().getBodyAsString().block()).contains("Worktree 已禁用");
+
+        // 2. Header returns 503
+        var hdrExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://localhost:8090/")
+                .header("Host", "localhost:8090")
+                .header(WorktreeRoutingWebFilter.HEADER_WORKTREE, "paused")
+        );
+        filter.filter(hdrExchange, ex -> Mono.error(new AssertionError("Disabled header must not reach chain"))).block();
+        assertThat(hdrExchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+
+        // 3. Console path stays accessible even for disabled subdomain
+        AtomicReference<Boolean> consoleReached = new AtomicReference<>(false);
+        var consoleExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://paused.localhost:8090/console/theme-worktree")
+                .header("Host", "paused.localhost:8090")
+        );
+        filter.filter(consoleExchange, ex -> {
+            consoleReached.set(true);
+            return Mono.empty();
+        }).block();
+        assertThat(consoleReached.get()).isTrue();
+
+        // 4. Stale cookie is expired and falls back to main site
+        AtomicReference<Boolean> cookieFallbackReached = new AtomicReference<>(false);
+        var cookieExchange = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://localhost:8090/")
+                .header("Host", "localhost:8090")
+                .cookie(new HttpCookie(WorktreeRoutingWebFilter.COOKIE_WORKTREE, "paused"))
+        );
+        filter.filter(cookieExchange, ex -> {
+            cookieFallbackReached.set(true);
+            return Mono.empty();
+        }).block();
+        assertThat(cookieFallbackReached.get()).isTrue();
+        var clearedCookie = cookieExchange.getResponse().getCookies().getFirst(WorktreeRoutingWebFilter.COOKIE_WORKTREE);
+        assertThat(clearedCookie).isNotNull();
+        assertThat(clearedCookie.getMaxAge().isZero()).isTrue();
+    }
 }

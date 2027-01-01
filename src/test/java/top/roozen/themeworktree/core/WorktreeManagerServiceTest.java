@@ -326,4 +326,78 @@ class WorktreeManagerServiceTest {
         assertThat(registry.findRoutableBySlug("feat-a")).isPresent();
         assertThat(registry.findRoutableBySlug("temp-wt")).isEmpty();
     }
+
+    @Test
+    void listAllExcludesSoftDeletedWorktrees(@TempDir Path tempDir) {
+        var client = mock(ReactiveExtensionClient.class);
+        var settingsService = mock(WorktreeSettingsService.class);
+        var overlayManager = mock(WorktreeOverlayManager.class);
+        var mirrorService = mock(ConfigMapMirrorService.class);
+        var registry = new WorktreeRegistry();
+
+        var active = existingWorktree(tempDir.resolve("active"), true, "wt-theme-demo-active");
+        var deleted = existingWorktree(tempDir.resolve("deleted"), true, "wt-theme-demo-deleted");
+        deleted.getMetadata().setName("wt-theme-demo-deleted");
+        deleted.getMetadata().setDeletionTimestamp(java.time.Instant.now());
+
+        when(client.listAll(any(Class.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.just(active, deleted));
+
+        var service = new WorktreeManagerService(client, settingsService, overlayManager, mirrorService, registry);
+        var result = service.listAll().block();
+
+        assertThat(result).isNotNull().hasSize(1);
+        assertThat(result.get(0).getMetadata().getName()).isEqualTo("wt-theme-demo-feat");
+    }
+
+    @Test
+    void browseDirectoriesRespectsAllowedRootsAndDetectsThemes(@TempDir Path tempDir) throws IOException {
+        Path root = Files.createDirectories(tempDir.resolve("worktrees"));
+        Path repoDir = Files.createDirectories(root.resolve("repo-group"));
+        Files.createDirectories(repoDir.resolve("sub-wt"));
+        Path themeDir = Files.createDirectories(root.resolve("alpha-wt"));
+        Files.createDirectories(themeDir.resolve("templates"));
+        Files.writeString(themeDir.resolve("theme.yaml"), """
+            metadata:
+              name: theme-demo
+            spec:
+              displayName: Demo
+              version: 1.0.0
+            """);
+        Files.createDirectories(root.resolve(".hidden-tmp"));
+        Files.createDirectories(root.resolve("node_modules"));
+
+        var settings = WorktreePluginSettings.defaults();
+        var scanRoot = new WorktreePluginSettings.ScanRoot();
+        scanRoot.setPath(root.toString());
+        scanRoot.setMaxDepth(2);
+        settings.getBasic().setScanRoots(List.of(scanRoot));
+
+        var client = mock(ReactiveExtensionClient.class);
+        var settingsService = mock(WorktreeSettingsService.class);
+        var overlayManager = mock(WorktreeOverlayManager.class);
+        var mirrorService = mock(ConfigMapMirrorService.class);
+        var registry = new WorktreeRegistry();
+
+        when(settingsService.getSettings()).thenReturn(Mono.just(settings));
+        when(overlayManager.getThemesRoot()).thenReturn(tempDir.resolve("themes"));
+        when(client.listAll(any(Class.class), any(ListOptions.class), any(Sort.class))).thenReturn(Flux.empty());
+
+        var service = new WorktreeManagerService(client, settingsService, overlayManager, mirrorService, registry);
+
+        var browse = service.browseDirectories(null).block();
+        assertThat(browse).isNotNull();
+        assertThat(browse.entries()).hasSize(2);
+        assertThat(browse.entries().get(0).name()).isEqualTo("alpha-wt");
+        assertThat(browse.entries().get(0).hasThemeYaml()).isTrue();
+        assertThat(browse.entries().get(0).baseThemeName()).isEqualTo("theme-demo");
+        assertThat(browse.entries().get(0).hasTemplates()).isTrue();
+        assertThat(browse.entries().get(1).name()).isEqualTo("repo-group");
+        assertThat(browse.entries().get(1).hasThemeYaml()).isFalse();
+        assertThat(browse.entries().get(1).hasChildren()).isTrue();
+
+        assertThatThrownBy(() -> service.browseDirectories(tempDir.toString()).block())
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("扫描根目录");
+    }
 }

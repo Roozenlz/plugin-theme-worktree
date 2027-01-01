@@ -78,7 +78,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
     @Override
     @NonNull
     public Mono<Void> filter(@NonNull ServerWebExchange exchange, @NonNull WebFilterChain chain) {
-        if (registry.listRoutable().isEmpty() && !hasSwitchQueryParam(exchange)) {
+        if (!registry.hasAnyRegistered() && !hasSwitchQueryParam(exchange)) {
             return chain.filter(exchange);
         }
         return settingsService.getSettings()
@@ -106,18 +106,38 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
             return handleCookieSwitchRedirect(exchange);
         }
 
-        Optional<ResolvedWorktreeContext> resolvedOpt = resolveWorktree(exchange, settings);
-        if (resolvedOpt.isEmpty()) {
+        String rawPath = exchange.getRequest().getURI().getRawPath();
+        String path = rawPath != null ? rawPath : "/";
+
+        Optional<ResolvedWorktreeContext> matchedOpt = resolveAnyWorktree(exchange, settings);
+        if (matchedOpt.isEmpty()) {
+            // If a stale HALO_WORKTREE cookie points to a missing record, expire it cleanly
+            clearStaleCookieIfNeeded(exchange, settings);
             return chain.filter(exchange);
         }
 
-        ResolvedWorktreeContext ctx = resolvedOpt.get();
+        ResolvedWorktreeContext ctx = matchedOpt.get();
         WorktreeRegistry.ResolvedWorktree wt = ctx.worktree();
+
+        if (!wt.isRoutable()) {
+            if (ctx.source() == ResolvedWorktreeContext.MatchSource.COOKIE) {
+                ResponseCookie expired = ResponseCookie.from(COOKIE_WORKTREE, "")
+                    .path("/")
+                    .httpOnly(true)
+                    .sameSite("Lax")
+                    .maxAge(Duration.ZERO)
+                    .build();
+                exchange.getResponse().addCookie(expired);
+                return chain.filter(exchange);
+            }
+            if (!shouldSkipHtmlRouting(path)) {
+                return renderUnavailableResponse(exchange, wt);
+            }
+            return chain.filter(exchange);
+        }
+
         exchange.getAttributes().put(ResolvedWorktreeContext.EXCHANGE_ATTR, ctx);
         exchange.getAttributes().put(ModelConst.NO_CACHE, Boolean.TRUE);
-
-        String rawPath = exchange.getRequest().getURI().getRawPath();
-        String path = rawPath != null ? rawPath : "/";
 
         // Intercept theme assets & ui-plugin assets directly from the worktree directory
         Mono<Boolean> assetServed = tryServeWorktreeAsset(exchange, path, wt, settings);
@@ -128,6 +148,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
             if (shouldSkipHtmlRouting(path)) {
                 return chain.filter(exchange);
             }
+            exchange.getResponse().getHeaders().setCacheControl(CacheControl.noStore().mustRevalidate());
             // Prefer clean URL reflection via ThemeContext.builder() (active = true, unique shadow name)
             if (settings.getRouting().isCleanUrlReflectionEnabled() && themeContextBridge.isAvailable()) {
                 Optional<Object> themeContext = themeContextBridge.buildActiveContext(
@@ -146,6 +167,104 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
                 .build();
             return chain.filter(exchange.mutate().request(mutatedRequest).build());
         });
+    }
+
+    private void clearStaleCookieIfNeeded(ServerWebExchange exchange, WorktreePluginSettings settings) {
+        if (!settings.getRouting().isCookieEnabled()) {
+            return;
+        }
+        HttpCookie cookie = exchange.getRequest().getCookies().getFirst(COOKIE_WORKTREE);
+        if (cookie != null && StringUtils.isNotBlank(cookie.getValue())
+            && registry.findRoutableBySlug(cookie.getValue()).isEmpty()) {
+            exchange.getResponse().addCookie(ResponseCookie.from(COOKIE_WORKTREE, "")
+                .path("/")
+                .httpOnly(true)
+                .sameSite("Lax")
+                .maxAge(Duration.ZERO)
+                .build());
+        }
+    }
+
+    private Mono<Void> renderUnavailableResponse(ServerWebExchange exchange, WorktreeRegistry.ResolvedWorktree wt) {
+        var response = exchange.getResponse();
+        response.setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
+        response.getHeaders().setCacheControl(CacheControl.noStore());
+        response.getHeaders().setContentType(new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8));
+        if (!wt.enabled()) {
+            response.getHeaders().set("X-Halo-Worktree-Disabled", "true");
+        } else {
+            response.getHeaders().set("X-Halo-Worktree-Phase", wt.phase().name());
+        }
+
+        URI reqUri = exchange.getRequest().getURI();
+        String scheme = StringUtils.defaultIfBlank(reqUri.getScheme(), "http");
+        int port = reqUri.getPort();
+        String portPart = port > 0 && port != 80 && port != 443 ? ":" + port : "";
+        String mainUrl = scheme + "://localhost" + portPart + "/";
+        String consoleUrl = mainUrl + "console/theme-worktree";
+
+        String title = !wt.enabled() ? "Worktree 已禁用" : "Worktree 暂不可用";
+        String reason = !wt.enabled()
+            ? "该 Worktree 路由已在 Halo 后台禁用，当前已阻止访问预览。"
+            : "当前状态为 " + escapeHtml(wt.phase().name()) + "，请确认模板目录已构建并重新同步。";
+        String slug = escapeHtml(wt.slug());
+
+        String html = """
+            <!DOCTYPE html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="UTF-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+              <title>%s - %s</title>
+              <style>
+                body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f8fafc; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 20px; box-sizing: border-box; }
+                .card { max-width: 440px; width: 100%%; background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 28px; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.06); }
+                .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #b45309; background: #fef3c7; border-radius: 999px; padding: 3px 10px; margin-bottom: 12px; font-family: ui-monospace, monospace; }
+                h1 { margin: 0 0 8px; font-size: 20px; }
+                p { margin: 0 0 20px; font-size: 14px; line-height: 1.6; color: #475569; }
+                .actions { display: flex; flex-wrap: wrap; gap: 10px; }
+                a { text-decoration: none; font-size: 13px; font-weight: 600; padding: 9px 14px; border-radius: 8px; }
+                .primary { background: #0f172a; color: #fff; }
+                .secondary { background: #f1f5f9; color: #0f172a; border: 1px solid #cbd5e1; }
+                @media (prefers-color-scheme: dark) {
+                  body { background: #0b1120; color: #f8fafc; }
+                  .card { background: #111827; border-color: #1f2937; box-shadow: none; }
+                  p { color: #94a3b8; }
+                  .primary { background: #f8fafc; color: #0f172a; }
+                  .secondary { background: #1f2937; color: #f8fafc; border-color: #374151; }
+                }
+              </style>
+            </head>
+            <body>
+              <div class="card">
+                <div class="badge">WT: %s</div>
+                <h1>%s</h1>
+                <p>%s</p>
+                <div class="actions">
+                  <a class="primary" href="%s">返回主站预览</a>
+                  <a class="secondary" href="%s">前往 Worktree 管理</a>
+                </div>
+              </div>
+            </body>
+            </html>
+            """.formatted(title, slug, slug, title, reason, mainUrl, consoleUrl);
+
+        if (HttpMethod.HEAD.equals(exchange.getRequest().getMethod())) {
+            return response.setComplete();
+        }
+        DataBuffer buffer = response.bufferFactory().wrap(html.getBytes(StandardCharsets.UTF_8));
+        return response.writeWith(Mono.just(buffer));
+    }
+
+    private static String escapeHtml(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&#39;");
     }
 
     private Mono<Boolean> tryServeWorktreeAsset(
@@ -258,13 +377,20 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
     }
 
     Optional<ResolvedWorktreeContext> resolveWorktree(ServerWebExchange exchange, WorktreePluginSettings settings) {
+        return resolveAnyWorktree(exchange, settings).filter(ctx -> ctx.worktree().isRoutable());
+    }
+
+    private Optional<ResolvedWorktreeContext> resolveAnyWorktree(
+        ServerWebExchange exchange,
+        WorktreePluginSettings settings
+    ) {
         var routing = settings.getRouting();
 
         // 1. Header routing (highest priority)
         if (routing.isHeaderEnabled()) {
             String headerSlug = exchange.getRequest().getHeaders().getFirst(HEADER_WORKTREE);
             if (StringUtils.isNotBlank(headerSlug)) {
-                return registry.findRoutableBySlug(headerSlug)
+                return registry.findBySlug(headerSlug)
                     .map(wt -> new ResolvedWorktreeContext(wt, ResolvedWorktreeContext.MatchSource.HEADER));
             }
         }
@@ -274,7 +400,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
             String host = WorktreeHostPolicy.extractHost(exchange);
             String subSlug = WorktreeHostPolicy.extractLocalhostSubdomainSlug(host);
             if (StringUtils.isNotBlank(subSlug)) {
-                return registry.findRoutableBySlug(subSlug)
+                return registry.findBySlug(subSlug)
                     .map(wt -> new ResolvedWorktreeContext(wt, ResolvedWorktreeContext.MatchSource.SUBDOMAIN));
             }
         }
@@ -283,7 +409,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
         if (routing.isCookieEnabled()) {
             HttpCookie cookie = exchange.getRequest().getCookies().getFirst(COOKIE_WORKTREE);
             if (cookie != null && StringUtils.isNotBlank(cookie.getValue())) {
-                return registry.findRoutableBySlug(cookie.getValue())
+                return registry.findBySlug(cookie.getValue())
                     .map(wt -> new ResolvedWorktreeContext(wt, ResolvedWorktreeContext.MatchSource.COOKIE));
             }
         }

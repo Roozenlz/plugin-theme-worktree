@@ -10,7 +10,7 @@ metadata:
     rbac.authorization.halo.run/ui-permissions: '["plugin:theme-worktree:manage"]'
 rules:
   - apiGroups: [ "console.api.worktree.roozen.top" ]
-    resources: [ "worktrees", "worktrees/scan", "worktrees/reload", "worktrees/reload-all", "worktrees/sync-config", "worktrees/sync-config-all", "worktrees/cleanup", "themes" ]
+    resources: [ "worktrees", "worktrees/browse", "worktrees/scan", "worktrees/reload", "worktrees/reload-all", "worktrees/sync-config", "worktrees/sync-config-all", "worktrees/cleanup", "themes" ]
     verbs: [ "get", "list", "create", "update", "delete" ]
   - apiGroups: [ "worktree.roozen.top" ]
     resources: [ "themeworktrees" ]

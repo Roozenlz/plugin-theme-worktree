@@ -37,6 +37,9 @@ public class WorktreeConsoleEndpoint implements CustomEndpoint {
             .GET("/worktrees", this::listWorktrees, builder -> builder
                 .operationId("ListThemeWorktrees")
                 .description("List all registered theme worktrees and runtime capabilities."))
+            .GET("/worktrees/browse", this::browseDirectories, builder -> builder
+                .operationId("BrowseThemeWorktreeDirectories")
+                .description("Browse allowed scan root subdirectories for manual registration."))
             .POST("/worktrees/scan", this::scanWorktrees, builder -> builder
                 .operationId("ScanThemeWorktrees")
                 .description("Scan configured container roots and reconcile auto-discovered worktrees."))
@@ -93,6 +96,14 @@ public class WorktreeConsoleEndpoint implements CustomEndpoint {
             body.put("scanning", managerService.isScanning());
             return ServerResponse.ok().bodyValue(body);
         });
+    }
+
+    private Mono<ServerResponse> browseDirectories(ServerRequest request) {
+        String requestedPath = request.queryParam("path").orElse(null);
+        return managerService.browseDirectories(requestedPath)
+            .flatMap(result -> ServerResponse.ok().bodyValue(result))
+            .onErrorResume(IllegalArgumentException.class, e ->
+                ServerResponse.badRequest().bodyValue(Map.of("message", e.getMessage())));
     }
 
     private Mono<ServerResponse> scanWorktrees(ServerRequest request) {

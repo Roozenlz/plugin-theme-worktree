@@ -3,6 +3,9 @@ import {
   Dialog,
   Toast,
   VButton,
+  VDropdown,
+  VDropdownDivider,
+  VDropdownItem,
   VLoading,
   VPageHeader,
   VPageShell,
@@ -13,6 +16,7 @@ import { computed, onMounted, ref } from "vue";
 import logoUrl from "@/assets/logo.svg";
 import IconAlertTriangle from "~icons/tabler/alert-triangle";
 import IconCheck from "~icons/tabler/check";
+import IconChevronDown from "~icons/tabler/chevron-down";
 import IconCopy from "~icons/tabler/copy";
 import IconExternalLink from "~icons/tabler/external-link";
 import IconFolder from "~icons/tabler/folder";
@@ -82,6 +86,71 @@ const scanRootsText = computed(() => {
   return scanRoots.value.map((r) => r.path).join(", ");
 });
 
+const MAX_VISIBLE_THEME_PILLS = 6;
+
+const themeCounts = computed(() => {
+  const counts = new Map<string, number>();
+  for (const item of items.value) {
+    const name = item.spec.baseThemeName;
+    if (!name) continue;
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  return counts;
+});
+
+const activeThemeOptions = computed(() =>
+  Array.from(themeCounts.value.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+);
+
+const visibleThemePills = computed(() => {
+  const pills = activeThemeOptions.value.slice(0, MAX_VISIBLE_THEME_PILLS);
+  const selected = baseThemeFilter.value;
+  if (selected !== "ALL" && !pills.some((p) => p.name === selected)) {
+    pills.push({ name: selected, count: themeCounts.value.get(selected) || 0 });
+  }
+  return pills;
+});
+
+const overflowActiveThemes = computed(() => {
+  const shown = new Set(visibleThemePills.value.map((p) => p.name));
+  return activeThemeOptions.value.filter((opt) => !shown.has(opt.name));
+});
+
+const idleThemes = computed(() => {
+  const shown = new Set(visibleThemePills.value.map((p) => p.name));
+  return baseThemes.value
+    .filter((name) => !themeCounts.value.has(name) && !shown.has(name))
+    .sort((a, b) => a.localeCompare(b));
+});
+
+const overflowCount = computed(() => overflowActiveThemes.value.length + idleThemes.value.length);
+
+const hasActiveFilters = computed(
+  () =>
+    Boolean(searchQuery.value.trim()) ||
+    baseThemeFilter.value !== "ALL" ||
+    statusFilter.value !== "ALL"
+);
+
+function toggleThemeFilter(themeName: string) {
+  baseThemeFilter.value = baseThemeFilter.value === themeName ? "ALL" : themeName;
+}
+
+function selectThemeFilter(themeName: string) {
+  baseThemeFilter.value = themeName;
+}
+
+function reconcileThemeFilter() {
+  if (baseThemeFilter.value === "ALL") return;
+  const hasItem = themeCounts.value.has(baseThemeFilter.value);
+  const isInstalled = baseThemes.value.includes(baseThemeFilter.value);
+  if (!hasItem && !isInstalled) {
+    baseThemeFilter.value = "ALL";
+  }
+}
+
 const filteredItems = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
   return items.value.filter((item) => {
@@ -133,6 +202,7 @@ async function fetchList(silent = false) {
     pluginEnabled.value = data.pluginEnabled !== false;
     scanRoots.value = data.scanRoots || [];
     routing.value = data.routing || null;
+    reconcileThemeFilter();
   } catch (err) {
     Toast.error(errMessage(err, "加载 Worktree 列表失败"));
   } finally {
@@ -312,6 +382,10 @@ function handleDelete(item: ThemeWorktree) {
     onConfirm: async () => {
       try {
         await worktreeApi.remove(item.metadata.name);
+        items.value = items.value.filter((i) => i.metadata.name !== item.metadata.name);
+        if (baseThemeFilter.value !== "ALL" && !themeCounts.value.has(baseThemeFilter.value)) {
+          baseThemeFilter.value = "ALL";
+        }
         Toast.success("已移除");
         await fetchList(true);
       } catch (err) {
@@ -329,6 +403,12 @@ function handleCleanupMissing() {
     onConfirm: async () => {
       try {
         const { data } = await worktreeApi.cleanup();
+        items.value = items.value.filter(
+          (i) => i.status?.phase !== "MISSING" && i.status?.phase !== "INVALID"
+        );
+        if (baseThemeFilter.value !== "ALL" && !themeCounts.value.has(baseThemeFilter.value)) {
+          baseThemeFilter.value = "ALL";
+        }
         Toast.success(`已清理 ${data.removed} 条失效记录`);
         await fetchList(true);
       } catch (err) {
@@ -487,83 +567,144 @@ onMounted(() => fetchList());
 
       <!-- 工具栏 -->
       <div class="wt-toolbar">
-        <div class="wt-search">
-          <IconSearch class="wt-search-icon" />
-          <input
-            v-model="searchQuery"
-            type="text"
-            class="wt-search-input"
-            placeholder="搜索 slug、分支名、路径或主主题..."
-          />
-          <button
-            v-if="searchQuery"
-            type="button"
-            class="wt-search-clear"
-            aria-label="清空搜索"
-            @click="searchQuery = ''"
-          >
-            <IconX />
-          </button>
+        <div class="wt-toolbar-top">
+          <div class="wt-search">
+            <IconSearch class="wt-search-icon" />
+            <input
+              v-model="searchQuery"
+              type="text"
+              class="wt-search-input"
+              placeholder="搜索 slug、分支名、路径或主主题..."
+            />
+            <button
+              v-if="searchQuery"
+              type="button"
+              class="wt-search-clear"
+              aria-label="清空搜索"
+              @click="searchQuery = ''"
+            >
+              <IconX />
+            </button>
+          </div>
+
+          <div class="wt-toolbar-controls">
+            <div v-if="readyCount > 0" class="wt-batch-actions">
+              <button
+                type="button"
+                class="wt-icon-btn"
+                style="height: 36px; padding: 0 10px; font-size: 12px;"
+                :disabled="batchSyncing"
+                title="将主主题配置同步至所有就绪 Worktree"
+                @click="handleSyncConfigAll"
+              >
+                <IconStack2 />
+                {{ batchSyncing ? "同步中..." : "全部同步" }}
+              </button>
+              <button
+                type="button"
+                class="wt-icon-btn"
+                style="height: 36px; padding: 0 10px; font-size: 12px;"
+                :disabled="batchReloading"
+                title="重建所有启用 Worktree 的覆盖层并重载"
+                @click="handleReloadAll"
+              >
+                <IconRefresh />
+                {{ batchReloading ? "重载中..." : "全部重载" }}
+              </button>
+            </div>
+
+            <div class="wt-segment" role="group" aria-label="视图切换">
+              <button
+                type="button"
+                class="wt-segment-btn"
+                :class="{ 'wt-segment-btn--active': viewMode === 'grid' }"
+                @click="viewMode = 'grid'"
+              >
+                <IconLayoutGrid />
+                卡片
+              </button>
+              <button
+                type="button"
+                class="wt-segment-btn"
+                :class="{ 'wt-segment-btn--active': viewMode === 'table' }"
+                @click="viewMode = 'table'"
+              >
+                <IconList />
+                表格
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div class="wt-toolbar-controls">
-          <div v-if="readyCount > 0" class="wt-batch-actions">
+        <div v-if="items.length > 0 || baseThemeFilter !== 'ALL'" class="wt-theme-bar">
+          <div class="wt-theme-chips" role="group" aria-label="按主主题筛选">
             <button
               type="button"
-              class="wt-icon-btn"
-              style="height: 36px; padding: 0 10px; font-size: 12px;"
-              :disabled="batchSyncing"
-              title="将主主题配置同步至所有就绪 Worktree"
-              @click="handleSyncConfigAll"
+              class="wt-theme-chip"
+              :class="{ 'wt-theme-chip--active': baseThemeFilter === 'ALL' }"
+              :aria-pressed="baseThemeFilter === 'ALL'"
+              @click="baseThemeFilter = 'ALL'"
             >
-              <IconStack2 />
-              {{ batchSyncing ? "同步中..." : "全部同步" }}
+              <span>全部主题</span>
+              <span class="wt-theme-chip-count">{{ totalCount }}</span>
             </button>
+
             <button
+              v-for="opt in visibleThemePills"
+              :key="opt.name"
               type="button"
-              class="wt-icon-btn"
-              style="height: 36px; padding: 0 10px; font-size: 12px;"
-              :disabled="batchReloading"
-              title="重建所有启用 Worktree 的覆盖层并重载"
-              @click="handleReloadAll"
+              class="wt-theme-chip"
+              :class="{ 'wt-theme-chip--active': baseThemeFilter === opt.name }"
+              :aria-pressed="baseThemeFilter === opt.name"
+              @click="toggleThemeFilter(opt.name)"
             >
-              <IconRefresh />
-              {{ batchReloading ? "重载中..." : "全部重载" }}
+              <span>{{ opt.name }}</span>
+              <span class="wt-theme-chip-count">{{ opt.count }}</span>
             </button>
+
+            <VDropdown v-if="overflowCount > 0" placement="bottom-start">
+              <button type="button" class="wt-theme-chip wt-theme-chip--more">
+                <span>更多主题 +{{ overflowCount }}</span>
+                <IconChevronDown class="wt-theme-caret" />
+              </button>
+              <template #popper>
+                <VDropdownItem
+                  v-for="opt in overflowActiveThemes"
+                  :key="opt.name"
+                  checkable
+                  :selected="baseThemeFilter === opt.name"
+                  @click="selectThemeFilter(opt.name)"
+                >
+                  <span class="wt-theme-menu-row">
+                    <span>{{ opt.name }}</span>
+                    <span class="wt-theme-menu-count">{{ opt.count }}</span>
+                  </span>
+                </VDropdownItem>
+                <VDropdownDivider v-if="overflowActiveThemes.length > 0 && idleThemes.length > 0" />
+                <VDropdownItem
+                  v-for="themeName in idleThemes"
+                  :key="themeName"
+                  checkable
+                  :selected="baseThemeFilter === themeName"
+                  @click="selectThemeFilter(themeName)"
+                >
+                  <span class="wt-theme-menu-row wt-theme-menu-row--idle">
+                    <span>{{ themeName }}</span>
+                    <span class="wt-theme-menu-count">0</span>
+                  </span>
+                </VDropdownItem>
+              </template>
+            </VDropdown>
           </div>
 
-          <select
-            v-if="baseThemes.length > 0"
-            v-model="baseThemeFilter"
-            class="wt-select-compact"
-            aria-label="按主主题筛选"
+          <button
+            v-if="hasActiveFilters"
+            type="button"
+            class="wt-theme-reset-btn"
+            @click="resetFilters"
           >
-            <option value="ALL">全部主主题</option>
-            <option v-for="themeName in baseThemes" :key="themeName" :value="themeName">
-              {{ themeName }}
-            </option>
-          </select>
-
-          <div class="wt-segment" role="group" aria-label="视图切换">
-            <button
-              type="button"
-              class="wt-segment-btn"
-              :class="{ 'wt-segment-btn--active': viewMode === 'grid' }"
-              @click="viewMode = 'grid'"
-            >
-              <IconLayoutGrid />
-              卡片
-            </button>
-            <button
-              type="button"
-              class="wt-segment-btn"
-              :class="{ 'wt-segment-btn--active': viewMode === 'table' }"
-              @click="viewMode = 'table'"
-            >
-              <IconList />
-              表格
-            </button>
-          </div>
+            重置筛选
+          </button>
         </div>
       </div>
 

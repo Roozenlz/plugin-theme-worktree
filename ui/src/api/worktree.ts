@@ -77,6 +77,24 @@ export interface BatchResult {
   errors: string[];
 }
 
+export interface BrowseEntry {
+  name: string;
+  path: string;
+  hasThemeYaml: boolean;
+  baseThemeName?: string | null;
+  hasTemplates: boolean;
+  alreadyRegistered: boolean;
+  hasChildren: boolean;
+}
+
+export interface BrowseResult {
+  currentPath: string;
+  rootPath: string;
+  parentPath?: string | null;
+  roots: string[];
+  entries: BrowseEntry[];
+}
+
 export interface RegisterWorktreePayload {
   worktreePath: string;
   slug?: string;
@@ -98,6 +116,10 @@ const BASE = "/apis/console.api.worktree.roozen.top/v1alpha1";
 
 export const worktreeApi = {
   list: () => axiosInstance.get<WorktreeListResponse>(`${BASE}/worktrees`),
+  browse: (path?: string) =>
+    axiosInstance.get<BrowseResult>(`${BASE}/worktrees/browse`, {
+      params: path ? { path } : undefined,
+    }),
   scan: () => axiosInstance.post<ScanResult>(`${BASE}/worktrees/scan`),
   register: (payload: RegisterWorktreePayload) =>
     axiosInstance.post<ThemeWorktree>(`${BASE}/worktrees`, payload),

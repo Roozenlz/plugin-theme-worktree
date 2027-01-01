@@ -125,12 +125,19 @@ public class WorktreeRegistry {
         }
     }
 
-    public Optional<ResolvedWorktree> findRoutableBySlug(String slug) {
+    public Optional<ResolvedWorktree> findBySlug(String slug) {
         if (StringUtils.isBlank(slug)) {
             return Optional.empty();
         }
-        return Optional.ofNullable(bySlug.get(slug.trim().toLowerCase()))
-            .filter(ResolvedWorktree::isRoutable);
+        return Optional.ofNullable(bySlug.get(slug.trim().toLowerCase()));
+    }
+
+    public boolean hasAnyRegistered() {
+        return !byName.isEmpty();
+    }
+
+    public Optional<ResolvedWorktree> findRoutableBySlug(String slug) {
+        return findBySlug(slug).filter(ResolvedWorktree::isRoutable);
     }
 
     public Optional<ResolvedWorktree> findByShadowThemeName(String shadowThemeName) {
