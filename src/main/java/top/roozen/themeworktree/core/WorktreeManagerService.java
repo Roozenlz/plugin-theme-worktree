@@ -4,7 +4,9 @@ import java.io.IOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.io.FileNotFoundException;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
@@ -21,8 +23,11 @@ import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -130,6 +135,20 @@ public class WorktreeManagerService {
                         }
                         Theme baseTheme = baseThemes.get(wt.getSpec().getBaseThemeName());
                         if (baseTheme == null) {
+                            var status = wt.getStatus() != null ? wt.getStatus() : new ThemeWorktree.Status();
+                            String shadowToClean = status.getShadowThemeName();
+                            if (status.getPhase() == ThemeWorktree.Phase.READY || StringUtils.isNotBlank(shadowToClean)) {
+                                status.setShadowThemeName(null);
+                                status.setShadowSettingName(null);
+                                status.setShadowConfigMapName(null);
+                                status.setPhase(ThemeWorktree.Phase.INVALID);
+                                status.setMessage("站点未安装对应主主题: " + wt.getSpec().getBaseThemeName());
+                                status.setLastSyncedAt(Instant.now());
+                                wt.setStatus(status);
+                                return overlayManager.cleanupShadowTheme(shadowToClean)
+                                    .then(client.update(wt))
+                                    .onErrorResume(e -> Mono.just(wt));
+                            }
                             return Mono.just(wt);
                         }
                         return syncOneInternal(wt, baseTheme, false)
@@ -286,35 +305,90 @@ public class WorktreeManagerService {
                 if (seenPaths.contains(normPath)) {
                     return Mono.empty();
                 }
-                return Mono.fromCallable(() -> Files.isDirectory(Path.of(normPath)))
+                return Mono.fromCallable(() -> {
+                        Path dir = Path.of(normPath);
+                        if (!Files.isDirectory(dir)) {
+                            return new Object[] { Boolean.FALSE, null };
+                        }
+                        return new Object[] { Boolean.TRUE, metadataParser.parseDetailed(dir) };
+                    })
                     .subscribeOn(Schedulers.boundedElastic())
-                    .flatMap(exists -> {
-                        if (exists) {
-                            return Mono.empty();
-                        }
+                    .flatMap(pair -> {
+                        boolean exists = Boolean.TRUE.equals(pair[0]);
                         var status = wt.getStatus() != null ? wt.getStatus() : new ThemeWorktree.Status();
-                        if (status.getPhase() == ThemeWorktree.Phase.MISSING) {
-                            return Mono.empty();
-                        }
                         String shadowToClean = status.getShadowThemeName();
-                        counters[2]++;
-                        if (autoCleanupMissing) {
+                        if (!exists) {
+                            if (status.getPhase() == ThemeWorktree.Phase.MISSING) {
+                                return Mono.empty();
+                            }
+                            counters[2]++;
+                            if (autoCleanupMissing) {
+                                return overlayManager.cleanupShadowTheme(shadowToClean)
+                                    .then(client.delete(wt))
+                                    .doOnSuccess(ignored -> registry.removeByName(wt.getMetadata().getName()))
+                                    .then();
+                            }
+                            status.setShadowThemeName(null);
+                            status.setShadowSettingName(null);
+                            status.setShadowConfigMapName(null);
+                            status.setPhase(ThemeWorktree.Phase.MISSING);
+                            status.setMessage("目录已不存在: " + normPath);
+                            status.setLastSyncedAt(Instant.now());
+                            wt.setStatus(status);
                             return overlayManager.cleanupShadowTheme(shadowToClean)
-                                .then(client.delete(wt))
-                                .doOnSuccess(ignored -> registry.removeByName(wt.getMetadata().getName()))
+                                .then(client.update(wt))
+                                .doOnNext(registry::upsert)
                                 .then();
                         }
-                        status.setShadowThemeName(null);
-                        status.setShadowSettingName(null);
-                        status.setShadowConfigMapName(null);
-                        status.setPhase(ThemeWorktree.Phase.MISSING);
-                        status.setMessage("目录已不存在: " + normPath);
-                        status.setLastSyncedAt(Instant.now());
-                        wt.setStatus(status);
-                        return overlayManager.cleanupShadowTheme(shadowToClean)
-                            .then(client.update(wt))
-                            .doOnNext(registry::upsert)
-                            .then();
+
+                        WorktreeMetadataParser.ParseResult parseResult = (WorktreeMetadataParser.ParseResult) pair[1];
+                        String invalidReason = null;
+                        if (!parseResult.isValid()) {
+                            invalidReason = StringUtils.defaultIfBlank(parseResult.errorMessage(), "主题清单无效");
+                        } else if (!parseResult.metadata().hasTemplates()) {
+                            invalidReason = "缺少 templates 目录";
+                        } else if (!baseThemes.containsKey(parseResult.metadata().baseThemeName())) {
+                            invalidReason = "站点未安装对应主主题: " + parseResult.metadata().baseThemeName();
+                        }
+                        if (invalidReason != null) {
+                            if (status.getPhase() == ThemeWorktree.Phase.INVALID
+                                && invalidReason.equals(status.getMessage())
+                                && StringUtils.isBlank(shadowToClean)) {
+                                return Mono.empty();
+                            }
+                            status.setShadowThemeName(null);
+                            status.setShadowSettingName(null);
+                            status.setShadowConfigMapName(null);
+                            status.setPhase(ThemeWorktree.Phase.INVALID);
+                            status.setMessage(invalidReason);
+                            status.setLastSyncedAt(Instant.now());
+                            wt.setStatus(status);
+                            return overlayManager.cleanupShadowTheme(shadowToClean)
+                                .then(client.update(wt))
+                                .doOnNext(registry::upsert)
+                                .then();
+                        }
+
+                        // Directory and manifest are valid but skipped by scanRoots discovery (e.g. maxDepth);
+                        // verify shadow Theme CR still exists if enabled so external deletion is reconciled.
+                        if (!wt.isEnabled()) {
+                            return Mono.empty();
+                        }
+                        Theme baseTheme = baseThemes.get(parseResult.metadata().baseThemeName());
+                        String expectedShadow = StringUtils.isNotBlank(shadowToClean)
+                            ? shadowToClean
+                            : WorktreePathSecurity.buildShadowThemeName(
+                                parseResult.metadata().baseThemeName(), wt.getSpec().getSlug());
+                        return client.fetch(Theme.class, expectedShadow)
+                            .hasElement()
+                            .flatMap(shadowExists -> {
+                                if (Boolean.TRUE.equals(shadowExists)) {
+                                    return Mono.empty();
+                                }
+                                return syncOneInternal(wt, baseTheme, false)
+                                    .doOnNext(registry::upsert)
+                                    .then();
+                            });
                     });
             })
             .then();
@@ -497,13 +571,15 @@ public class WorktreeManagerService {
                         ));
                     }
                 }
-                return Mono.fromCallable(() -> metadataParser.parse(path))
+                return Mono.fromCallable(() -> metadataParser.parseDetailed(path))
                     .subscribeOn(Schedulers.boundedElastic())
-                    .flatMap(metaOpt -> {
-                        if (metaOpt.isEmpty()) {
-                            return Mono.error(new IllegalArgumentException("该目录缺少有效的 theme.yaml"));
+                    .flatMap(parseResult -> {
+                        if (!parseResult.isValid()) {
+                            return Mono.error(new IllegalArgumentException(
+                                StringUtils.defaultIfBlank(parseResult.errorMessage(), "该目录缺少有效的 theme.yaml 或 theme.yml")
+                            ));
                         }
-                        var meta = metaOpt.get();
+                        var meta = parseResult.metadata();
                         Theme baseTheme = baseThemes.get(meta.baseThemeName());
                         if (baseTheme == null) {
                             return Mono.error(new IllegalArgumentException(
@@ -552,10 +628,15 @@ public class WorktreeManagerService {
                             status.setMessage("已禁用");
                             status.setLastSyncedAt(Instant.now());
                             wt.setStatus(status);
-                            return client.create(wt).doOnNext(registry::upsert);
+                            return client.create(wt)
+                                .onErrorMap(WorktreeManagerService::isNameConflictError, e ->
+                                    new WorktreeConflictException("Worktree 名称或 slug 已被并发登记: " + desiredSlug))
+                                .doOnNext(registry::upsert);
                         }
 
                         return client.create(wt)
+                            .onErrorMap(WorktreeManagerService::isNameConflictError, e ->
+                                new WorktreeConflictException("Worktree 名称或 slug 已被并发登记: " + desiredSlug))
                             .flatMap(saved -> syncOneInternal(saved, baseTheme, true))
                             .doOnNext(registry::upsert);
                     });
@@ -781,17 +862,52 @@ public class WorktreeManagerService {
             })
             .onErrorResume(e -> {
                 var status = wt.getStatus() != null ? wt.getStatus() : new ThemeWorktree.Status();
-                if (e instanceof SecurityException) {
+                if (e instanceof WorktreeInvalidManifestException) {
                     status.setShadowThemeName(null);
                     status.setShadowSettingName(null);
                     status.setShadowConfigMapName(null);
+                    status.setPhase(ThemeWorktree.Phase.INVALID);
+                } else if (e instanceof NoSuchFileException || e instanceof FileNotFoundException) {
+                    status.setShadowThemeName(null);
+                    status.setShadowSettingName(null);
+                    status.setShadowConfigMapName(null);
+                    status.setPhase(ThemeWorktree.Phase.MISSING);
+                } else if (e instanceof SecurityException) {
+                    status.setShadowThemeName(null);
+                    status.setShadowSettingName(null);
+                    status.setShadowConfigMapName(null);
+                    status.setPhase(ThemeWorktree.Phase.ERROR);
+                } else {
+                    status.setPhase(ThemeWorktree.Phase.ERROR);
                 }
-                status.setPhase(ThemeWorktree.Phase.ERROR);
                 status.setMessage(e.getMessage());
                 status.setLastSyncedAt(Instant.now());
                 wt.setStatus(status);
                 return client.update(wt);
             });
+    }
+
+    static boolean isNameConflictError(Throwable error) {
+        Throwable cursor = error;
+        int depth = 0;
+        while (cursor != null && depth < 5) {
+            if (cursor instanceof WorktreeConflictException
+                || cursor instanceof DuplicateKeyException
+                || cursor instanceof OptimisticLockingFailureException) {
+                return true;
+            }
+            if (cursor instanceof ResponseStatusException rse && rse.getStatusCode().value() == 409) {
+                return true;
+            }
+            String simpleName = cursor.getClass().getSimpleName();
+            if ("DuplicateNameException".equals(simpleName)
+                || "OptimisticLockingFailureException".equals(simpleName)) {
+                return true;
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return false;
     }
 
     private Set<String> collectActiveShadowThemeNames(List<ThemeWorktree> worktrees) {

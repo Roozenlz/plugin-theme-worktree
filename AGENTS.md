@@ -15,7 +15,7 @@
 
 - **源目录只读**：容器内 `/root/worktrees` 以 `:ro` 只读挂载。所有覆盖层目录、软链接与重写后的 `theme.yaml` / `settings.yaml` / `annotations.yaml` 仅写入 `/root/.halo2/themes/wt-*`，删除覆盖层使用非跟随删除（`deletePathNoFollow`），绝不修改或删除源 worktree 文件。
 - **零重复工作台**：覆盖层仅软链 `templates`、`i18n` 与 `screenshot.*`，严禁软链 `ui-plugin/`（防止 Halo `ThemeReconciler` 重复注册 Console 工作台）。`ui-plugin/dist/` 资源统一由 `WorktreeRoutingWebFilter` 按请求拦截直出，缺失时回退主主题。
-- **隔离配置名**：影子主题使用独立的 `settingName` / `configMapName`（Halo 删除 Theme CR 时会连带删除其引用的 Setting 与 ConfigMap）。`MIRROR` 模式由 `ConfigMapMirrorReconciler` 单向镜像；删除影子主题前校验 `worktree.roozen.top/managed=true` 标签。
+- **隔离配置名**：影子主题使用独立的 `settingName` / `configMapName`。Halo `ThemeReconciler` 删除 Theme CR 时仅级联删除其引用的 `Setting`、`AnnotationSetting` 与主题目录，**不会**删除 `ConfigMap`；因此影子 `ConfigMap` 由 `WorktreeOverlayManager` 在删除影子 Theme CR 后经双重校验（`wt-*` 前缀、排除所有非托管主题 `configMapName`、`managed=true` 标签或刚删除托管影子 Theme 声明的专属 `wt-*-config`）显式清理。`MIRROR` 模式由 `ConfigMapMirrorReconciler` 单向镜像，更新时补齐 `worktree.roozen.top/managed=true` 标签并对乐观锁冲突有界重试。
 - **启动时序**：由 `ThemeWorktreePlugin.start()` 在 `schemeManager.register(ThemeWorktree.class)` **之后**触发 `WorktreeStartupLifecycle.onPluginStarted()`（`stop()` 对称清理），保持该显式调用链（不改为 `SmartLifecycle`）。
 - **响应式与延迟求值**：
   - 静态资源存在性校验卸载到 `Schedulers.boundedElastic()` 并带超时，返回 `Optional<Path>`（不在 `Mono.fromCallable` 中返回 `null`）。

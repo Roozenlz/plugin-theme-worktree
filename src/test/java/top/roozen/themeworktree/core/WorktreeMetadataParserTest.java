@@ -49,20 +49,76 @@ class WorktreeMetadataParserTest {
     }
 
     @Test
-    void fallsBackGracefullyForUnreachableWindowsGitdirPointer(@TempDir Path tempDir) throws IOException {
-        Path wt = Files.createDirectories(tempDir.resolve("feat-win-wt"));
-        Files.writeString(wt.resolve("theme.yaml"), """
+    void supportsYmlVariantAndDetectsDualSuffixConflicts(@TempDir Path tempDir) throws IOException {
+        Path ymlWt = Files.createDirectories(tempDir.resolve("yml-wt"));
+        Files.createDirectories(ymlWt.resolve("templates"));
+        Files.writeString(ymlWt.resolve("theme.yml"), """
+            metadata:
+              name: theme-demo
+            spec:
+              displayName: Demo YML
+              version: 1.2.3
+            """);
+        Files.writeString(ymlWt.resolve("settings.yml"), "metadata:\n  name: demo-setting\n");
+        Files.writeString(ymlWt.resolve("annotations.yml"), "metadata:\n  name: ann-ext\n");
+
+        var ymlResult = parser.parseDetailed(ymlWt);
+        assertThat(ymlResult.isValid()).isTrue();
+        assertThat(ymlResult.metadata().baseThemeName()).isEqualTo("theme-demo");
+        assertThat(ymlResult.metadata().hasSettingsYaml()).isTrue();
+        assertThat(ymlResult.metadata().hasAnnotationsYaml()).isTrue();
+
+        // Dual theme.yaml + theme.yml conflict
+        Files.writeString(ymlWt.resolve("theme.yaml"), "metadata:\n  name: theme-demo\n");
+        var themeConflict = parser.parseDetailed(ymlWt);
+        assertThat(themeConflict.status()).isEqualTo(WorktreeMetadataParser.ParseStatus.INVALID);
+        assertThat(themeConflict.errorMessage()).contains("theme.yaml").contains("theme.yml");
+        assertThat(parser.parse(ymlWt)).isEmpty();
+
+        // Dual settings.yaml + settings.yml conflict
+        Files.deleteIfExists(ymlWt.resolve("theme.yaml"));
+        Files.writeString(ymlWt.resolve("settings.yaml"), "metadata:\n  name: demo-setting\n");
+        var settingsConflict = parser.parseDetailed(ymlWt);
+        assertThat(settingsConflict.status()).isEqualTo(WorktreeMetadataParser.ParseStatus.INVALID);
+        assertThat(settingsConflict.errorMessage()).contains("settings.yaml").contains("settings.yml");
+
+        // Corrupt YAML reports INVALID
+        Files.deleteIfExists(ymlWt.resolve("settings.yaml"));
+        Files.writeString(ymlWt.resolve("theme.yml"), ": [broken yaml");
+        var corrupt = parser.parseDetailed(ymlWt);
+        assertThat(corrupt.status()).isEqualTo(WorktreeMetadataParser.ParseStatus.INVALID);
+    }
+
+    @Test
+    void parsesReachableRelativeGitdirPointerAndFallsBackForWindowsPath(@TempDir Path tempDir) throws IOException {
+        Path fakeGitDir = Files.createDirectories(tempDir.resolve("fake-gitdir"));
+        Files.writeString(fakeGitDir.resolve("HEAD"), "ref: refs/heads/feat/real-branch\n");
+
+        Path relWt = Files.createDirectories(tempDir.resolve("feat-rel-wt"));
+        Files.createDirectories(relWt.resolve("templates"));
+        Files.writeString(relWt.resolve("theme.yaml"), """
+            metadata:
+              name: theme-demo
+            spec:
+              version: 1.0.0
+            """);
+        Files.writeString(relWt.resolve(".git"), "gitdir: ../fake-gitdir\n");
+        assertThat(parser.parse(relWt)).isPresent().get()
+            .extracting(WorktreeMetadataParser.ThemeMetadata::branch)
+            .isEqualTo("feat/real-branch");
+
+        Path winWt = Files.createDirectories(tempDir.resolve("feat-win-wt"));
+        Files.writeString(winWt.resolve("theme.yaml"), """
             metadata:
               name: theme-demo
             spec:
               displayName: Demo
               version: 1.0.0
             """);
-        Files.createDirectories(wt.resolve("templates"));
-        Files.writeString(wt.resolve(".git"), "gitdir: C:/work/theme-demo/.git/worktrees/feat-win-wt\n");
-
-        var metaOpt = parser.parse(wt);
-        assertThat(metaOpt).isPresent();
-        assertThat(metaOpt.get().branch()).isEqualTo("feat-win-wt");
+        Files.createDirectories(winWt.resolve("templates"));
+        Files.writeString(winWt.resolve(".git"), "gitdir: C:/work/theme-demo/.git/worktrees/feat-win-wt\n");
+        assertThat(parser.parse(winWt)).isPresent().get()
+            .extracting(WorktreeMetadataParser.ThemeMetadata::branch)
+            .isEqualTo("feat-win-wt");
     }
 }

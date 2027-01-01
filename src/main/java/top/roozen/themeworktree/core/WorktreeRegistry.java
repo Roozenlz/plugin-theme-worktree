@@ -1,13 +1,17 @@
 package top.roozen.themeworktree.core;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
 import top.roozen.themeworktree.extension.ThemeWorktree;
@@ -39,36 +43,29 @@ public class WorktreeRegistry {
         }
     }
 
-    private final Map<String, ResolvedWorktree> bySlug = new ConcurrentHashMap<>();
-    private final Map<String, ResolvedWorktree> byShadowTheme = new ConcurrentHashMap<>();
-    private final Map<String, ResolvedWorktree> byName = new ConcurrentHashMap<>();
+    private record IndexSnapshot(
+        Map<String, ResolvedWorktree> bySlug,
+        Map<String, ResolvedWorktree> byShadowTheme,
+        Map<String, ResolvedWorktree> byName,
+        List<ResolvedWorktree> routableList
+    ) {
+        static final IndexSnapshot EMPTY = new IndexSnapshot(Map.of(), Map.of(), Map.of(), List.of());
+    }
+
+    private final AtomicReference<IndexSnapshot> snapshotRef = new AtomicReference<>(IndexSnapshot.EMPTY);
     private final Set<String> trackedBaseConfigMaps = ConcurrentHashMap.newKeySet();
 
     public void replaceAll(Collection<ThemeWorktree> worktrees) {
-        Map<String, ResolvedWorktree> nextBySlug = new ConcurrentHashMap<>();
-        Map<String, ResolvedWorktree> nextByShadow = new ConcurrentHashMap<>();
-        Map<String, ResolvedWorktree> nextByName = new ConcurrentHashMap<>();
-
+        Map<String, ResolvedWorktree> nextByName = new HashMap<>();
         if (worktrees != null) {
             for (ThemeWorktree wt : worktrees) {
                 ResolvedWorktree resolved = toResolved(wt);
-                if (resolved == null) {
-                    continue;
-                }
-                nextByName.put(resolved.name(), resolved);
-                nextBySlug.put(resolved.slug().toLowerCase(), resolved);
-                if (StringUtils.isNotBlank(resolved.shadowThemeName())) {
-                    nextByShadow.put(resolved.shadowThemeName(), resolved);
+                if (resolved != null) {
+                    nextByName.put(resolved.name(), resolved);
                 }
             }
         }
-
-        bySlug.clear();
-        bySlug.putAll(nextBySlug);
-        byShadowTheme.clear();
-        byShadowTheme.putAll(nextByShadow);
-        byName.clear();
-        byName.putAll(nextByName);
+        snapshotRef.set(buildSnapshot(nextByName.values()));
     }
 
     public void replaceTrackedBaseConfigMaps(Collection<String> configMapNames) {
@@ -104,36 +101,36 @@ public class WorktreeRegistry {
         if (resolved == null) {
             return;
         }
-        removeByName(resolved.name());
-        byName.put(resolved.name(), resolved);
-        bySlug.put(resolved.slug().toLowerCase(), resolved);
-        if (StringUtils.isNotBlank(resolved.shadowThemeName())) {
-            byShadowTheme.put(resolved.shadowThemeName(), resolved);
-        }
+        snapshotRef.updateAndGet(current -> {
+            Map<String, ResolvedWorktree> nextByName = new HashMap<>(current.byName());
+            nextByName.put(resolved.name(), resolved);
+            return buildSnapshot(nextByName.values());
+        });
     }
 
     public void removeByName(String name) {
         if (StringUtils.isBlank(name)) {
             return;
         }
-        ResolvedWorktree removed = byName.remove(name);
-        if (removed != null) {
-            bySlug.remove(removed.slug().toLowerCase(), removed);
-            if (StringUtils.isNotBlank(removed.shadowThemeName())) {
-                byShadowTheme.remove(removed.shadowThemeName(), removed);
+        snapshotRef.updateAndGet(current -> {
+            if (!current.byName().containsKey(name)) {
+                return current;
             }
-        }
+            Map<String, ResolvedWorktree> nextByName = new HashMap<>(current.byName());
+            nextByName.remove(name);
+            return buildSnapshot(nextByName.values());
+        });
     }
 
     public Optional<ResolvedWorktree> findBySlug(String slug) {
         if (StringUtils.isBlank(slug)) {
             return Optional.empty();
         }
-        return Optional.ofNullable(bySlug.get(slug.trim().toLowerCase()));
+        return Optional.ofNullable(snapshotRef.get().bySlug().get(slug.trim().toLowerCase(Locale.ROOT)));
     }
 
     public boolean hasAnyRegistered() {
-        return !byName.isEmpty();
+        return !snapshotRef.get().byName().isEmpty();
     }
 
     public Optional<ResolvedWorktree> findRoutableBySlug(String slug) {
@@ -144,30 +141,57 @@ public class WorktreeRegistry {
         if (StringUtils.isBlank(shadowThemeName)) {
             return Optional.empty();
         }
-        return Optional.ofNullable(byShadowTheme.get(shadowThemeName));
+        return Optional.ofNullable(snapshotRef.get().byShadowTheme().get(shadowThemeName));
     }
 
     public List<ResolvedWorktree> listRoutable() {
-        return byName.values().stream()
-            .filter(ResolvedWorktree::isRoutable)
-            .sorted(Comparator.comparing(ResolvedWorktree::slug))
-            .toList();
+        return snapshotRef.get().routableList();
     }
 
     public List<ResolvedWorktree> listByBaseTheme(String baseThemeName) {
         if (StringUtils.isBlank(baseThemeName)) {
             return List.of();
         }
-        return byName.values().stream()
+        return snapshotRef.get().byName().values().stream()
             .filter(wt -> baseThemeName.equals(wt.baseThemeName()))
             .toList();
     }
 
     public void clear() {
-        bySlug.clear();
-        byShadowTheme.clear();
-        byName.clear();
+        snapshotRef.set(IndexSnapshot.EMPTY);
         trackedBaseConfigMaps.clear();
+    }
+
+    private static IndexSnapshot buildSnapshot(Collection<ResolvedWorktree> items) {
+        if (items.isEmpty()) {
+            return IndexSnapshot.EMPTY;
+        }
+        List<ResolvedWorktree> sortedByName = new ArrayList<>(items);
+        sortedByName.sort(Comparator.comparing(ResolvedWorktree::name));
+
+        Map<String, ResolvedWorktree> nextByName = new HashMap<>(sortedByName.size());
+        Map<String, ResolvedWorktree> nextBySlug = new HashMap<>(sortedByName.size());
+        Map<String, ResolvedWorktree> nextByShadow = new HashMap<>(sortedByName.size());
+        List<ResolvedWorktree> routable = new ArrayList<>();
+
+        for (ResolvedWorktree resolved : sortedByName) {
+            nextByName.put(resolved.name(), resolved);
+            nextBySlug.putIfAbsent(resolved.slug().toLowerCase(Locale.ROOT), resolved);
+            if (StringUtils.isNotBlank(resolved.shadowThemeName())) {
+                nextByShadow.putIfAbsent(resolved.shadowThemeName(), resolved);
+            }
+            if (resolved.isRoutable()) {
+                routable.add(resolved);
+            }
+        }
+        routable.sort(Comparator.comparing(ResolvedWorktree::slug));
+
+        return new IndexSnapshot(
+            Map.copyOf(nextBySlug),
+            Map.copyOf(nextByShadow),
+            Map.copyOf(nextByName),
+            List.copyOf(routable)
+        );
     }
 
     private ResolvedWorktree toResolved(ThemeWorktree wt) {
