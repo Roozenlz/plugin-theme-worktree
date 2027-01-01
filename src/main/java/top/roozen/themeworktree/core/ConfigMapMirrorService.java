@@ -6,11 +6,14 @@ import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Mono;
 import run.halo.app.core.extension.Theme;
 import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.Metadata;
+import run.halo.app.extension.MetadataOperator;
 import run.halo.app.extension.ReactiveExtensionClient;
 import top.roozen.themeworktree.extension.ThemeWorktree;
 
@@ -18,6 +21,8 @@ import top.roozen.themeworktree.extension.ThemeWorktree;
 @Component
 @RequiredArgsConstructor
 public class ConfigMapMirrorService {
+
+    static final int MAX_OPTIMISTIC_RETRIES = 3;
 
     private final ReactiveExtensionClient client;
 
@@ -54,12 +59,37 @@ public class ConfigMapMirrorService {
 
     private Mono<Boolean> upsertShadowConfigMap(String shadowConfigMapName, Map<String, String> sourceData) {
         Map<String, String> copied = sourceData != null ? new HashMap<>(sourceData) : new HashMap<>();
+        return upsertShadowConfigMapWithRetry(shadowConfigMapName, copied, 0)
+            .onErrorResume(e -> {
+                log.warn("Failed to mirror ConfigMap {}: {}", shadowConfigMapName, e.getMessage());
+                return Mono.just(false);
+            });
+    }
+
+    private Mono<Boolean> upsertShadowConfigMapWithRetry(
+        String shadowConfigMapName,
+        Map<String, String> copied,
+        int attempt
+    ) {
         return client.fetch(ConfigMap.class, shadowConfigMapName)
             .flatMap(existing -> {
-                if (copied.equals(existing.getData())) {
+                MetadataOperator meta = existing.getMetadata() != null ? existing.getMetadata() : new Metadata();
+                Map<String, String> labels = meta.getLabels() != null
+                    ? new HashMap<>(meta.getLabels())
+                    : new HashMap<>();
+                boolean hasManagedLabel = "true".equalsIgnoreCase(labels.get(ThemeWorktree.MANAGED_LABEL));
+                boolean dataChanged = !copied.equals(existing.getData());
+                if (!dataChanged && hasManagedLabel) {
                     return Mono.just(false);
                 }
-                existing.setData(copied);
+                if (!hasManagedLabel) {
+                    labels.put(ThemeWorktree.MANAGED_LABEL, "true");
+                    meta.setLabels(labels);
+                    existing.setMetadata(meta);
+                }
+                if (dataChanged) {
+                    existing.setData(new HashMap<>(copied));
+                }
                 return client.update(existing).thenReturn(true);
             })
             .switchIfEmpty(Mono.defer(() -> {
@@ -70,13 +100,38 @@ public class ConfigMapMirrorService {
                 labels.put(ThemeWorktree.MANAGED_LABEL, "true");
                 meta.setLabels(labels);
                 cm.setMetadata(meta);
-                cm.setData(copied);
+                cm.setData(new HashMap<>(copied));
                 return client.create(cm).thenReturn(true);
             }))
             .onErrorResume(e -> {
-                log.warn("Failed to mirror ConfigMap {}: {}", shadowConfigMapName, e.getMessage());
-                return Mono.just(false);
+                if (isRetryableConflict(e) && attempt < MAX_OPTIMISTIC_RETRIES) {
+                    log.debug(
+                        "Retrying ConfigMap mirror for {} after conflict (attempt {}/{}): {}",
+                        shadowConfigMapName, attempt + 1, MAX_OPTIMISTIC_RETRIES, e.getMessage()
+                    );
+                    return Mono.defer(() -> upsertShadowConfigMapWithRetry(shadowConfigMapName, copied, attempt + 1));
+                }
+                return Mono.error(e);
             });
+    }
+
+    private static boolean isRetryableConflict(Throwable error) {
+        Throwable cursor = error;
+        int depth = 0;
+        while (cursor != null && depth < 5) {
+            if (cursor instanceof OptimisticLockingFailureException
+                || cursor instanceof DuplicateKeyException) {
+                return true;
+            }
+            String simpleName = cursor.getClass().getSimpleName();
+            if ("OptimisticLockingFailureException".equals(simpleName)
+                || "DuplicateNameException".equals(simpleName)) {
+                return true;
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return false;
     }
 
     public Mono<Void> stampMirroredTime(String worktreeCrName) {

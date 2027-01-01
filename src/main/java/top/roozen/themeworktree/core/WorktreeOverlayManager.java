@@ -2,11 +2,14 @@ package top.roozen.themeworktree.core;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
 import java.time.Instant;
@@ -15,12 +18,14 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.LoaderOptions;
@@ -29,7 +34,9 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 import org.yaml.snakeyaml.representer.Representer;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import run.halo.app.core.extension.AnnotationSetting;
 import run.halo.app.core.extension.Theme;
+import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
@@ -59,8 +66,31 @@ public class WorktreeOverlayManager {
         boolean hasTemplates,
         boolean hasUiPluginDist,
         Instant uiPluginDistModifiedAt,
-        String version
+        String version,
+        boolean hasAnnotationsYaml,
+        Set<String> expectedAnnotationNames
     ) {
+        public OverlayResult(
+            String shadowThemeName,
+            String shadowSettingName,
+            String shadowConfigMapName,
+            boolean hasTemplates,
+            boolean hasUiPluginDist,
+            Instant uiPluginDistModifiedAt,
+            String version
+        ) {
+            this(
+                shadowThemeName,
+                shadowSettingName,
+                shadowConfigMapName,
+                hasTemplates,
+                hasUiPluginDist,
+                uiPluginDistModifiedAt,
+                version,
+                false,
+                Set.of()
+            );
+        }
     }
 
     public Path getThemesRoot() {
@@ -77,7 +107,9 @@ public class WorktreeOverlayManager {
         return Mono.fromCallable(() -> buildOverlayFiles(getThemesRoot(), wt, baseTheme, allowedScanRoots))
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(IO_TIMEOUT)
-            .flatMap(result -> upsertShadowThemeCr(wt, baseTheme, result, requestReload).thenReturn(result));
+            .flatMap(result -> upsertShadowThemeCr(wt, baseTheme, result, requestReload)
+                .then(cleanupStaleAnnotationSettings(result.shadowThemeName(), result.expectedAnnotationNames()))
+                .thenReturn(result));
     }
 
     OverlayResult buildOverlayFiles(
@@ -99,18 +131,35 @@ public class WorktreeOverlayManager {
         Path worktreePath = Path.of(wt.getSpec().getWorktreePath()).toAbsolutePath().normalize();
 
         if (!Files.isDirectory(worktreePath)) {
-            throw new IOException("Worktree directory does not exist: " + worktreePath);
+            throw new NoSuchFileException("Worktree directory does not exist: " + worktreePath);
         }
 
-        var meta = metadataParser.parse(worktreePath)
-            .orElseThrow(() -> new IOException("Missing or invalid theme.yaml in " + worktreePath));
+        WorktreeMetadataParser.ParseResult parseResult = metadataParser.parseDetailed(worktreePath);
+        if (!parseResult.isValid()) {
+            throw new WorktreeInvalidManifestException(
+                StringUtils.defaultIfBlank(parseResult.errorMessage(), "Missing or invalid theme manifest in " + worktreePath)
+            );
+        }
+        var meta = parseResult.metadata();
         if (!meta.hasTemplates()) {
-            throw new IOException("Missing templates directory in " + worktreePath);
+            throw new WorktreeInvalidManifestException("Missing templates directory in " + worktreePath);
+        }
+
+        Path themeSrc;
+        Optional<Path> settingsSrcOpt;
+        Optional<Path> annotationsSrcOpt;
+        try {
+            themeSrc = WorktreeMetadataParser.resolveSingleManifestFile(worktreePath, "theme")
+                .orElseThrow(() -> new WorktreeInvalidManifestException("Missing theme.yaml or theme.yml in " + worktreePath));
+            settingsSrcOpt = WorktreeMetadataParser.resolveSingleManifestFile(worktreePath, "settings");
+            annotationsSrcOpt = WorktreeMetadataParser.resolveSingleManifestFile(worktreePath, "annotations");
+        } catch (IllegalStateException e) {
+            throw new WorktreeInvalidManifestException(e.getMessage());
         }
 
         String shadowThemeName = WorktreePathSecurity.buildShadowThemeName(baseName, slug);
-        String shadowSettingName = meta.hasSettingsYaml() ? shadowThemeName + "-setting" : null;
-        String shadowConfigMapName = meta.hasSettingsYaml() ? shadowThemeName + "-config" : null;
+        String shadowSettingName = settingsSrcOpt.isPresent() ? shadowThemeName + "-setting" : null;
+        String shadowConfigMapName = settingsSrcOpt.isPresent() ? shadowThemeName + "-config" : null;
         String shadowVersion = StringUtils.defaultIfBlank(meta.version(), "0.0.0") + "-wt-" + slug;
         String displayName = "[WT] " + StringUtils.defaultIfBlank(wt.getSpec().getDisplayName(), slug);
 
@@ -144,32 +193,19 @@ public class WorktreeOverlayManager {
             }
         }
 
-        // Rewrite theme.yaml with shadow identifiers
-        writeRewrittenThemeYaml(
-            worktreePath.resolve("theme.yaml"),
-            overlayDir.resolve("theme.yaml"),
+        // Rewrite manifests (theme/settings/annotations, .yaml or .yml) atomically and clean opposite suffixes
+        Set<String> expectedAnnotationNames = rewriteManifestFiles(
+            worktreePath,
+            overlayDir,
+            themeSrc,
+            settingsSrcOpt,
+            annotationsSrcOpt,
             shadowThemeName,
             displayName,
             shadowVersion,
             shadowSettingName,
             shadowConfigMapName
         );
-
-        // Rewrite settings.yaml if present
-        Path settingsOut = overlayDir.resolve("settings.yaml");
-        if (meta.hasSettingsYaml()) {
-            writeRewrittenSettingsYaml(worktreePath.resolve("settings.yaml"), settingsOut, shadowSettingName);
-        } else {
-            deletePathNoFollow(settingsOut);
-        }
-
-        // Rewrite annotations.yaml if present
-        Path annotationsOut = overlayDir.resolve("annotations.yaml");
-        if (meta.hasAnnotationsYaml()) {
-            writeRewrittenAnnotationsYaml(worktreePath.resolve("annotations.yaml"), annotationsOut, shadowThemeName);
-        } else {
-            deletePathNoFollow(annotationsOut);
-        }
 
         return new OverlayResult(
             shadowThemeName,
@@ -178,11 +214,73 @@ public class WorktreeOverlayManager {
             meta.hasTemplates(),
             meta.hasUiPluginDist(),
             meta.uiPluginDistModifiedAt(),
-            shadowVersion
+            shadowVersion,
+            annotationsSrcOpt.isPresent(),
+            expectedAnnotationNames
         );
     }
 
-    private Mono<Theme> upsertShadowThemeCr(
+    Set<String> rewriteManifestFiles(
+        Path worktreePath,
+        Path overlayDir,
+        Path themeSrc,
+        Optional<Path> settingsSrcOpt,
+        Optional<Path> annotationsSrcOpt,
+        String shadowThemeName,
+        String displayName,
+        String shadowVersion,
+        String shadowSettingName,
+        String shadowConfigMapName
+    ) throws IOException {
+        Files.createDirectories(overlayDir);
+
+        // Rewrite theme.yaml/theme.yml with shadow identifiers and remove opposite suffix
+        String themeFileName = themeSrc.getFileName().toString();
+        deletePathNoFollow(overlayDir.resolve(oppositeYamlSuffix(themeFileName)));
+        writeRewrittenThemeYaml(
+            themeSrc,
+            overlayDir.resolve(themeFileName),
+            shadowThemeName,
+            displayName,
+            shadowVersion,
+            shadowSettingName,
+            shadowConfigMapName
+        );
+
+        // Rewrite settings.yaml/settings.yml if present; otherwise delete both suffixes
+        if (settingsSrcOpt.isPresent()) {
+            Path settingsSrc = settingsSrcOpt.get();
+            String settingsFileName = settingsSrc.getFileName().toString();
+            deletePathNoFollow(overlayDir.resolve(oppositeYamlSuffix(settingsFileName)));
+            writeRewrittenSettingsYaml(settingsSrc, overlayDir.resolve(settingsFileName), shadowSettingName);
+        } else {
+            deletePathNoFollow(overlayDir.resolve("settings.yaml"));
+            deletePathNoFollow(overlayDir.resolve("settings.yml"));
+        }
+
+        // Rewrite annotations.yaml/annotations.yml if present; otherwise delete both suffixes
+        Set<String> expectedAnnotationNames = Set.of();
+        if (annotationsSrcOpt.isPresent()) {
+            Path annotationsSrc = annotationsSrcOpt.get();
+            String annotationsFileName = annotationsSrc.getFileName().toString();
+            deletePathNoFollow(overlayDir.resolve(oppositeYamlSuffix(annotationsFileName)));
+            expectedAnnotationNames = writeRewrittenAnnotationsYaml(
+                annotationsSrc, overlayDir.resolve(annotationsFileName), shadowThemeName
+            );
+        } else {
+            deletePathNoFollow(overlayDir.resolve("annotations.yaml"));
+            deletePathNoFollow(overlayDir.resolve("annotations.yml"));
+        }
+        return expectedAnnotationNames;
+    }
+
+    private static String oppositeYamlSuffix(String fileName) {
+        return fileName.endsWith(".yml")
+            ? fileName.substring(0, fileName.length() - 4) + ".yaml"
+            : fileName.substring(0, fileName.length() - 5) + ".yml";
+    }
+
+    Mono<Theme> upsertShadowThemeCr(
         ThemeWorktree wt,
         Theme baseTheme,
         OverlayResult result,
@@ -199,6 +297,23 @@ public class WorktreeOverlayManager {
                     return Mono.error(new IllegalStateException(
                         "Refusing to overwrite non-managed theme: " + shadowName
                     ));
+                }
+                Map<String, String> existingLabels = existing.getMetadata() != null
+                    ? existing.getMetadata().getLabels()
+                    : null;
+                if (existingLabels != null) {
+                    String existingSlug = existingLabels.get(ThemeWorktree.SLUG_LABEL);
+                    if (StringUtils.isNotBlank(existingSlug) && !existingSlug.equalsIgnoreCase(slug)) {
+                        return Mono.error(new WorktreeConflictException(
+                            "影子主题 " + shadowName + " 已归属其他 slug (" + existingSlug + ")，拒绝覆盖 (" + slug + ")"
+                        ));
+                    }
+                    String existingBase = existingLabels.get(ThemeWorktree.BASE_THEME_LABEL);
+                    if (StringUtils.isNotBlank(existingBase) && !existingBase.equalsIgnoreCase(baseName)) {
+                        return Mono.error(new WorktreeConflictException(
+                            "影子主题 " + shadowName + " 已归属其他主主题 (" + existingBase + ")，拒绝覆盖 (" + baseName + ")"
+                        ));
+                    }
                 }
                 applyShadowSpecAndMeta(existing, baseTheme, result, baseName, slug, displayName, requestReload);
                 return client.update(existing);
@@ -263,24 +378,78 @@ public class WorktreeOverlayManager {
         target.setSpec(spec);
     }
 
+    Mono<Void> cleanupStaleAnnotationSettings(String shadowThemeName, Set<String> expectedAnnotationNames) {
+        if (StringUtils.isBlank(shadowThemeName) || !shadowThemeName.startsWith("wt-")) {
+            return Mono.empty();
+        }
+        Set<String> expected = expectedAnnotationNames != null ? expectedAnnotationNames : Set.of();
+        return client.listAll(AnnotationSetting.class, ListOptions.builder().build(), Sort.unsorted())
+            .filter(as -> as != null && as.getMetadata() != null && StringUtils.isNotBlank(as.getMetadata().getName()))
+            .filter(as -> {
+                Map<String, String> labels = as.getMetadata().getLabels();
+                return labels != null && shadowThemeName.equals(labels.get(Theme.THEME_NAME_LABEL));
+            })
+            .filter(as -> !expected.contains(as.getMetadata().getName()))
+            .concatMap(as -> client.delete(as)
+                .doOnSuccess(ignored -> log.debug(
+                    "Deleted stale AnnotationSetting {} for shadow theme {}",
+                    as.getMetadata().getName(), shadowThemeName
+                ))
+                .onErrorResume(e -> {
+                    log.warn(
+                        "Failed deleting stale AnnotationSetting {} for {}: {}",
+                        as.getMetadata().getName(), shadowThemeName, e.getMessage()
+                    );
+                    return Mono.empty();
+                }))
+            .then()
+            .onErrorResume(e -> {
+                log.warn("Failed cleaning stale AnnotationSettings for {}: {}", shadowThemeName, e.getMessage());
+                return Mono.empty();
+            });
+    }
+
     public Mono<Void> cleanupShadowTheme(String shadowThemeName) {
         if (StringUtils.isBlank(shadowThemeName)) {
             return Mono.empty();
         }
+        return loadNonManagedThemeConfigMaps()
+            .flatMap(protectedConfigMaps -> cleanupShadowThemeInternal(shadowThemeName, protectedConfigMaps));
+    }
+
+    private Mono<Void> cleanupShadowThemeInternal(String shadowThemeName, Set<String> protectedConfigMaps) {
+        record CleanupPlan(boolean canDelete, String configMapName, boolean allowUnlabeledDeclaredCm) {
+        }
+
         return client.fetch(Theme.class, shadowThemeName)
             .flatMap(theme -> {
                 if (!isManagedShadow(theme)) {
                     log.warn("Refusing to delete non-managed theme: {}", shadowThemeName);
-                    return Mono.just(false);
+                    return Mono.just(new CleanupPlan(false, null, false));
                 }
-                return client.delete(theme).thenReturn(true);
+                String declaredCm = theme.getSpec() != null ? theme.getSpec().getConfigMapName() : null;
+                boolean declaredShadowCm = StringUtils.isNotBlank(declaredCm)
+                    && declaredCm.startsWith("wt-")
+                    && declaredCm.endsWith("-config");
+                // Delete Theme CR first so Halo ThemeReconciler stops referencing its resources.
+                return client.delete(theme)
+                    .thenReturn(new CleanupPlan(
+                        true,
+                        StringUtils.isNotBlank(declaredCm) ? declaredCm : shadowThemeName + "-config",
+                        declaredShadowCm
+                    ));
             })
-            .defaultIfEmpty(true)
-            .flatMap(canDeleteOverlay -> {
-                if (!Boolean.TRUE.equals(canDeleteOverlay)) {
+            .defaultIfEmpty(new CleanupPlan(true, shadowThemeName + "-config", false))
+            .flatMap(plan -> {
+                if (!plan.canDelete()) {
                     return Mono.empty();
                 }
-                return Mono.fromRunnable(() -> {
+                Mono<Boolean> cmDelete = deleteShadowConfigMapIfSafe(
+                    plan.configMapName(),
+                    protectedConfigMaps,
+                    plan.allowUnlabeledDeclaredCm()
+                );
+                return cmDelete.then(Mono.fromRunnable(() -> {
                     try {
                         Path themesRoot = getThemesRoot().toAbsolutePath().normalize();
                         Path overlayDir = themesRoot.resolve(shadowThemeName).normalize();
@@ -292,22 +461,37 @@ public class WorktreeOverlayManager {
                     } catch (IOException e) {
                         log.warn("Failed to remove overlay directory for {}: {}", shadowThemeName, e.getMessage());
                     }
-                }).subscribeOn(Schedulers.boundedElastic()).then();
+                }).subscribeOn(Schedulers.boundedElastic()).then());
             });
     }
 
     public Mono<Void> cleanupAllManagedShadows() {
-        return client.listAll(Theme.class, ListOptions.builder().build(), org.springframework.data.domain.Sort.unsorted())
-            .filter(WorktreeOverlayManager::isManagedShadow)
-            .flatMap(theme -> cleanupShadowTheme(theme.getMetadata().getName()))
+        Set<String> protectedConfigMaps = ConcurrentHashMap.newKeySet();
+        List<String> managedNames = new ArrayList<>();
+        return client.listAll(Theme.class, ListOptions.builder().build(), Sort.unsorted())
+            .filter(theme -> theme != null && theme.getMetadata() != null && StringUtils.isNotBlank(theme.getMetadata().getName()))
+            .doOnNext(theme -> {
+                if (isManagedShadow(theme)) {
+                    String name = theme.getMetadata().getName();
+                    if (name.startsWith("wt-")) {
+                        managedNames.add(name);
+                    }
+                } else if (theme.getSpec() != null && StringUtils.isNotBlank(theme.getSpec().getConfigMapName())) {
+                    protectedConfigMaps.add(theme.getSpec().getConfigMapName());
+                }
+            })
+            .then(Mono.defer(() -> reactor.core.publisher.Flux.fromIterable(managedNames)
+                .concatMap(name -> cleanupShadowThemeInternal(name, protectedConfigMaps))
+                .then()))
+            .then(Mono.defer(() -> cleanupOrphanManagedConfigMaps(Set.of(), protectedConfigMaps, Set.of())))
             .then();
     }
 
     /**
-     * Reconcile orphan managed shadow Theme CRs and stale {@code wt-*} overlay directories left behind
-     * when a {@link ThemeWorktree} CR is deleted externally. Only touches Themes labeled
-     * {@code worktree.roozen.top/managed=true} and non-symlink {@code wt-*} overlay directories not
-     * referenced by any active worktree.
+     * Reconcile orphan managed shadow Theme CRs, orphan managed shadow ConfigMaps, and stale {@code wt-*}
+     * overlay directories left behind when a {@link ThemeWorktree} CR is deleted externally. Only touches
+     * Themes labeled {@code worktree.roozen.top/managed=true}, ConfigMaps passing double-verification,
+     * and non-symlink {@code wt-*} overlay directories not referenced by any active worktree or non-managed theme.
      */
     public Mono<Integer> cleanupOrphanManagedShadows(Set<String> activeShadowThemeNames) {
         return cleanupOrphanManagedShadows(activeShadowThemeNames, DEFAULT_ORPHAN_DIR_GRACE_PERIOD);
@@ -317,24 +501,46 @@ public class WorktreeOverlayManager {
         Set<String> active = activeShadowThemeNames != null ? activeShadowThemeNames : Set.of();
         Duration grace = orphanDirGracePeriod != null ? orphanDirGracePeriod : DEFAULT_ORPHAN_DIR_GRACE_PERIOD;
         Set<String> cleanedCrNames = ConcurrentHashMap.newKeySet();
+        Set<String> cleanedConfigMaps = ConcurrentHashMap.newKeySet();
         Set<String> nonManagedThemeNames = ConcurrentHashMap.newKeySet();
+        Set<String> protectedConfigMaps = ConcurrentHashMap.newKeySet();
+        Set<String> activeConfigMaps = ConcurrentHashMap.newKeySet();
+        for (String shadowName : active) {
+            if (StringUtils.isNotBlank(shadowName)) {
+                activeConfigMaps.add(shadowName + "-config");
+            }
+        }
         AtomicInteger orphanCrCount = new AtomicInteger(0);
 
-        return client.listAll(Theme.class, ListOptions.builder().build(), org.springframework.data.domain.Sort.unsorted())
+        return client.listAll(Theme.class, ListOptions.builder().build(), Sort.unsorted())
             .filter(theme -> theme != null && theme.getMetadata() != null && StringUtils.isNotBlank(theme.getMetadata().getName()))
             .filter(theme -> {
                 String name = theme.getMetadata().getName();
                 if (!isManagedShadow(theme)) {
-                    // Protect non-managed themes whose name happens to start with "wt-" from orphan dir cleanup.
+                    // Protect non-managed themes whose name happens to start with "wt-" and their ConfigMaps.
                     nonManagedThemeNames.add(name);
+                    if (theme.getSpec() != null && StringUtils.isNotBlank(theme.getSpec().getConfigMapName())) {
+                        protectedConfigMaps.add(theme.getSpec().getConfigMapName());
+                    }
                     return false;
                 }
-                return name.startsWith("wt-") && !active.contains(name);
+                if (active.contains(name)) {
+                    if (theme.getSpec() != null && StringUtils.isNotBlank(theme.getSpec().getConfigMapName())) {
+                        activeConfigMaps.add(theme.getSpec().getConfigMapName());
+                    }
+                    return false;
+                }
+                return name.startsWith("wt-");
             })
             .concatMap(theme -> {
                 String name = theme.getMetadata().getName();
                 cleanedCrNames.add(name);
-                return cleanupShadowTheme(name)
+                if (theme.getSpec() != null && StringUtils.isNotBlank(theme.getSpec().getConfigMapName())) {
+                    cleanedConfigMaps.add(theme.getSpec().getConfigMapName());
+                } else {
+                    cleanedConfigMaps.add(name + "-config");
+                }
+                return cleanupShadowThemeInternal(name, protectedConfigMaps)
                     .doOnSuccess(ignored -> orphanCrCount.incrementAndGet())
                     .onErrorResume(e -> {
                         log.warn("Failed cleaning orphan shadow theme {}: {}", name, e.getMessage());
@@ -383,7 +589,87 @@ public class WorktreeOverlayManager {
                 }
                 return removedDirs;
             }).subscribeOn(Schedulers.boundedElastic()).timeout(IO_TIMEOUT).onErrorReturn(0))
-            .map(dirCount -> orphanCrCount.get() + dirCount);
+            .flatMap(dirCount -> cleanupOrphanManagedConfigMaps(activeConfigMaps, protectedConfigMaps, cleanedConfigMaps)
+                .map(cmCount -> orphanCrCount.get() + dirCount + cmCount));
+    }
+
+    private Mono<Integer> cleanupOrphanManagedConfigMaps(
+        Set<String> activeConfigMaps,
+        Set<String> protectedConfigMaps,
+        Set<String> alreadyProcessedConfigMaps
+    ) {
+        AtomicInteger removedCms = new AtomicInteger(0);
+        return client.listAll(ConfigMap.class, ListOptions.builder().build(), Sort.unsorted())
+            .filter(cm -> cm != null && cm.getMetadata() != null && StringUtils.isNotBlank(cm.getMetadata().getName()))
+            .filter(WorktreeOverlayManager::isManagedConfigMap)
+            .filter(cm -> {
+                String name = cm.getMetadata().getName();
+                return name.startsWith("wt-")
+                    && name.endsWith("-config")
+                    && !protectedConfigMaps.contains(name)
+                    && !activeConfigMaps.contains(name)
+                    && !alreadyProcessedConfigMaps.contains(name);
+            })
+            .concatMap(cm -> client.delete(cm)
+                .doOnSuccess(ignored -> {
+                    removedCms.incrementAndGet();
+                    log.info("Removed orphan shadow ConfigMap: {}", cm.getMetadata().getName());
+                })
+                .onErrorResume(e -> {
+                    log.warn("Failed deleting orphan shadow ConfigMap {}: {}", cm.getMetadata().getName(), e.getMessage());
+                    return Mono.empty();
+                }))
+            .then(Mono.fromSupplier(removedCms::get))
+            .onErrorResume(e -> {
+                log.warn("Failed scanning orphan shadow ConfigMaps: {}", e.getMessage());
+                return Mono.just(0);
+            });
+    }
+
+    private Mono<Set<String>> loadNonManagedThemeConfigMaps() {
+        return client.listAll(Theme.class, ListOptions.builder().build(), Sort.unsorted())
+            .filter(theme -> theme != null && !isManagedShadow(theme))
+            .filter(theme -> theme.getSpec() != null && StringUtils.isNotBlank(theme.getSpec().getConfigMapName()))
+            .map(theme -> theme.getSpec().getConfigMapName())
+            .collect(java.util.stream.Collectors.toSet());
+    }
+
+    private Mono<Boolean> deleteShadowConfigMapIfSafe(
+        String configMapName,
+        Set<String> protectedConfigMaps,
+        boolean allowUnlabeledDeclaredByManagedTheme
+    ) {
+        if (StringUtils.isBlank(configMapName) || !configMapName.startsWith("wt-")) {
+            return Mono.just(false);
+        }
+        if (protectedConfigMaps != null && protectedConfigMaps.contains(configMapName)) {
+            log.warn("Refusing to delete ConfigMap {} referenced by a non-managed theme", configMapName);
+            return Mono.just(false);
+        }
+        return client.fetch(ConfigMap.class, configMapName)
+            .flatMap(cm -> {
+                boolean managedLabel = isManagedConfigMap(cm);
+                boolean declaredMatch = allowUnlabeledDeclaredByManagedTheme && configMapName.endsWith("-config");
+                if (!managedLabel && !declaredMatch) {
+                    log.warn("Refusing to delete unlabeled/unverified ConfigMap: {}", configMapName);
+                    return Mono.just(false);
+                }
+                return client.delete(cm)
+                    .doOnSuccess(ignored -> log.debug("Deleted shadow ConfigMap: {}", configMapName))
+                    .thenReturn(true);
+            })
+            .defaultIfEmpty(false)
+            .onErrorResume(e -> {
+                log.warn("Failed deleting shadow ConfigMap {}: {}", configMapName, e.getMessage());
+                return Mono.just(false);
+            });
+    }
+
+    public static boolean isManagedConfigMap(ConfigMap cm) {
+        if (cm == null || cm.getMetadata() == null || cm.getMetadata().getLabels() == null) {
+            return false;
+        }
+        return "true".equalsIgnoreCase(cm.getMetadata().getLabels().get(ThemeWorktree.MANAGED_LABEL));
     }
 
     public static boolean isManagedShadow(Theme theme) {
@@ -460,7 +746,7 @@ public class WorktreeOverlayManager {
         } else {
             spec.remove("configMapName");
         }
-        Files.writeString(dst, createDumperYaml().dump(doc), StandardCharsets.UTF_8);
+        writeFileAtomically(dst, createDumperYaml().dump(doc));
     }
 
     @SuppressWarnings("unchecked")
@@ -472,21 +758,24 @@ public class WorktreeOverlayManager {
         }
         Map<String, Object> metadata = ensureMap(doc, "metadata");
         metadata.put("name", shadowSettingName);
-        Files.writeString(dst, createDumperYaml().dump(doc), StandardCharsets.UTF_8);
+        writeFileAtomically(dst, createDumperYaml().dump(doc));
     }
 
     @SuppressWarnings("unchecked")
-    private void writeRewrittenAnnotationsYaml(Path src, Path dst, String shadowThemeName) throws IOException {
+    private Set<String> writeRewrittenAnnotationsYaml(Path src, Path dst, String shadowThemeName) throws IOException {
         Yaml reader = createSafeYaml();
         String content = Files.readString(src, StandardCharsets.UTF_8);
         List<Object> docs = new ArrayList<>();
+        Set<String> expectedNames = ConcurrentHashMap.newKeySet();
         for (Object item : reader.loadAll(content)) {
             if (item instanceof Map<?, ?> rawMap) {
                 Map<String, Object> doc = (Map<String, Object>) rawMap;
                 Map<String, Object> metadata = ensureMap(doc, "metadata");
                 Object origName = metadata.get("name");
                 if (origName != null) {
-                    metadata.put("name", shadowThemeName + "-" + origName);
+                    String rewrittenName = shadowThemeName + "-" + origName;
+                    metadata.put("name", rewrittenName);
+                    expectedNames.add(rewrittenName);
                 }
                 Map<String, Object> labels = ensureMap(metadata, "labels");
                 labels.put(Theme.THEME_NAME_LABEL, shadowThemeName);
@@ -494,7 +783,37 @@ public class WorktreeOverlayManager {
             }
         }
         if (!docs.isEmpty()) {
-            Files.writeString(dst, createDumperYaml().dumpAll(docs.iterator()), StandardCharsets.UTF_8);
+            writeFileAtomically(dst, createDumperYaml().dumpAll(docs.iterator()));
+        } else {
+            deletePathNoFollow(dst);
+        }
+        return Set.copyOf(expectedNames);
+    }
+
+    /**
+     * Write UTF-8 content atomically into {@code target}. Removes a pre-existing symlink at {@code target}
+     * first so writes never traverse into the read-only source worktree.
+     */
+    void writeFileAtomically(Path target, String content) throws IOException {
+        Path normalized = target.toAbsolutePath().normalize();
+        Path parent = normalized.getParent();
+        if (parent == null) {
+            throw new IOException("Target file has no parent directory: " + normalized);
+        }
+        Files.createDirectories(parent);
+        if (Files.isSymbolicLink(normalized)) {
+            Files.delete(normalized);
+        }
+        Path tempFile = Files.createTempFile(parent, ".wt-tmp-", ".tmp");
+        try {
+            Files.writeString(tempFile, content, StandardCharsets.UTF_8);
+            try {
+                Files.move(tempFile, normalized, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tempFile, normalized, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(tempFile);
         }
     }
 

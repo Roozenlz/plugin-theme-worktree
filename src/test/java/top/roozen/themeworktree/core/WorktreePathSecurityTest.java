@@ -20,10 +20,36 @@ class WorktreePathSecurityTest {
     }
 
     @Test
-    void buildShadowThemeNameStaysDnsSafe() {
+    void buildShadowThemeNameStaysDnsSafeAndPreservesShortNames() {
         String name = WorktreePathSecurity.buildShadowThemeName("theme-demo", "feat/header-v2");
         assertThat(name).isEqualTo("wt-theme-demo-feat-header-v2");
-        assertThat(name.length()).isLessThanOrEqualTo(63);
+        assertThat(name.length()).isLessThanOrEqualTo(55);
+    }
+
+    @Test
+    void buildShadowThemeNamePreventsTruncationCollisionsAndLeavesRoomForSettingSuffix() {
+        String longSlugA = "feature-very-long-shared-prefix-12345678-alpha";
+        String longSlugB = "feature-very-long-shared-prefix-12345678-beta";
+        String nameA = WorktreePathSecurity.buildShadowThemeName("theme-demo", longSlugA);
+        String nameB = WorktreePathSecurity.buildShadowThemeName("theme-demo", longSlugB);
+
+        assertThat(nameA).isNotEqualTo(nameB);
+        assertThat(nameA.length()).isLessThanOrEqualTo(55);
+        assertThat(nameB.length()).isLessThanOrEqualTo(55);
+        assertThat((nameA + "-setting").length()).isLessThanOrEqualTo(63);
+        assertThat((nameB + "-setting").length()).isLessThanOrEqualTo(63);
+
+        // Two long base theme names differing only after char 20 must not collide either
+        String baseA = "theme-with-very-long-name-one";
+        String baseB = "theme-with-very-long-name-two";
+        String baseShadowA = WorktreePathSecurity.buildShadowThemeName(baseA, "feat");
+        String baseShadowB = WorktreePathSecurity.buildShadowThemeName(baseB, "feat");
+        assertThat(baseShadowA).isNotEqualTo(baseShadowB);
+        assertThat((baseShadowA + "-setting").length()).isLessThanOrEqualTo(63);
+        assertThat((baseShadowB + "-setting").length()).isLessThanOrEqualTo(63);
+
+        // Deterministic output
+        assertThat(WorktreePathSecurity.buildShadowThemeName("theme-demo", longSlugA)).isEqualTo(nameA);
     }
 
     @Test

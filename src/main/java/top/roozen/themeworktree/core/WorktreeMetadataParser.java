@@ -29,24 +29,77 @@ public class WorktreeMetadataParser {
     ) {
     }
 
+    public enum ParseStatus {
+        VALID,
+        NOT_A_THEME,
+        INVALID
+    }
+
+    public record ParseResult(ParseStatus status, ThemeMetadata metadata, String errorMessage) {
+        public boolean isValid() {
+            return status == ParseStatus.VALID && metadata != null;
+        }
+    }
+
+    /**
+     * Resolve a single manifest file supporting both {@code .yaml} and {@code .yml}.
+     * Throws {@link IllegalStateException} when both suffixes coexist in the same directory.
+     */
+    public static Optional<Path> resolveSingleManifestFile(Path dir, String baseName) {
+        Path yaml = dir.resolve(baseName + ".yaml");
+        Path yml = dir.resolve(baseName + ".yml");
+        boolean hasYaml = Files.isRegularFile(yaml);
+        boolean hasYml = Files.isRegularFile(yml);
+        if (hasYaml && hasYml) {
+            throw new IllegalStateException(
+                "目录同时存在 " + baseName + ".yaml 与 " + baseName + ".yml，请只保留其中一个"
+            );
+        }
+        if (hasYaml) {
+            return Optional.of(yaml);
+        }
+        if (hasYml) {
+            return Optional.of(yml);
+        }
+        return Optional.empty();
+    }
+
     public Optional<ThemeMetadata> parse(Path worktreeDir) {
+        ParseResult result = parseDetailed(worktreeDir);
+        return result.isValid() ? Optional.of(result.metadata()) : Optional.empty();
+    }
+
+    public ParseResult parseDetailed(Path worktreeDir) {
         if (worktreeDir == null || !Files.isDirectory(worktreeDir)) {
-            return Optional.empty();
+            return new ParseResult(ParseStatus.NOT_A_THEME, null, "目录不存在");
         }
-        Path themeYaml = worktreeDir.resolve("theme.yaml");
-        if (!Files.isRegularFile(themeYaml)) {
-            return Optional.empty();
+        Optional<Path> themeFileOpt;
+        Optional<Path> settingsFileOpt;
+        Optional<Path> annotationsFileOpt;
+        try {
+            themeFileOpt = resolveSingleManifestFile(worktreeDir, "theme");
+            if (themeFileOpt.isEmpty()) {
+                return new ParseResult(ParseStatus.NOT_A_THEME, null, "缺少 theme.yaml 或 theme.yml");
+            }
+            settingsFileOpt = resolveSingleManifestFile(worktreeDir, "settings");
+            annotationsFileOpt = resolveSingleManifestFile(worktreeDir, "annotations");
+        } catch (IllegalStateException e) {
+            return new ParseResult(ParseStatus.INVALID, null, e.getMessage());
         }
-        Map<String, Object> doc = readYamlMap(themeYaml);
+
+        Path themeFile = themeFileOpt.get();
+        Map<String, Object> doc = readYamlMap(themeFile);
         if (doc == null) {
-            return Optional.empty();
+            return new ParseResult(ParseStatus.INVALID, null,
+                themeFile.getFileName() + " 内容损坏或不是有效的 YAML 映射");
         }
 
         Map<String, Object> metadata = asMap(doc.get("metadata"));
         Map<String, Object> spec = asMap(doc.get("spec"));
         String name = metadata != null ? asString(metadata.get("name")) : null;
         if (StringUtils.isBlank(name)) {
-            return Optional.empty();
+            return new ParseResult(ParseStatus.INVALID, null,
+                themeFile.getFileName() + " 缺少有效的 metadata.name");
         }
 
         String displayName = spec != null ? asString(spec.get("displayName")) : null;
@@ -71,11 +124,11 @@ public class WorktreeMetadataParser {
                 uiPluginDistModifiedAt = null;
             }
         }
-        boolean hasSettingsYaml = Files.isRegularFile(worktreeDir.resolve("settings.yaml"));
-        boolean hasAnnotationsYaml = Files.isRegularFile(worktreeDir.resolve("annotations.yaml"));
+        boolean hasSettingsYaml = settingsFileOpt.isPresent();
+        boolean hasAnnotationsYaml = annotationsFileOpt.isPresent();
         String branch = detectBranchGracefully(worktreeDir);
 
-        return Optional.of(new ThemeMetadata(
+        return new ParseResult(ParseStatus.VALID, new ThemeMetadata(
             name.trim(),
             displayName.trim(),
             version.trim(),
@@ -87,7 +140,7 @@ public class WorktreeMetadataParser {
             uiPluginDistModifiedAt,
             hasSettingsYaml,
             hasAnnotationsYaml
-        ));
+        ), null);
     }
 
     String detectBranchGracefully(Path worktreeDir) {
