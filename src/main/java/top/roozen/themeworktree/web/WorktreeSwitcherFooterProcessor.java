@@ -143,23 +143,55 @@ public class WorktreeSwitcherFooterProcessor implements TemplateFooterProcessor 
               var data = __WORKTREE_DATA__;
               var root = host.attachShadow({ mode: 'open' });
               var port = location.port ? (':' + location.port) : '';
+              var CLOSE_KEY = 'halo-theme-worktree-switcher-closed';
+              function readClosed() {
+                try {
+                  return sessionStorage.getItem(CLOSE_KEY) === '1';
+                } catch (e) {
+                  return false;
+                }
+              }
+              function writeClosed(closed) {
+                try {
+                  if (closed) {
+                    sessionStorage.setItem(CLOSE_KEY, '1');
+                  } else {
+                    sessionStorage.removeItem(CLOSE_KEY);
+                  }
+                } catch (e) {}
+              }
               var style = document.createElement('style');
               style.textContent = `
                 :host { position: fixed; right: 16px; bottom: 16px; z-index: 2147483000; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12px; color-scheme: light dark; }
-                .pill { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px; border: 1px solid rgba(148,163,184,.42); background: rgba(15,23,42,.88); color: #f8fafc; backdrop-filter: blur(10px); cursor: pointer; box-shadow: 0 10px 26px rgba(15,23,42,.26); user-select: none; font: inherit; transition: background-color .16s ease, border-color .16s ease; }
+                [hidden] { display: none !important; }
+                .pill { display: inline-flex; align-items: center; border-radius: 999px; border: 1px solid rgba(148,163,184,.42); background: rgba(15,23,42,.88); color: #f8fafc; backdrop-filter: blur(10px); box-shadow: 0 10px 26px rgba(15,23,42,.26); user-select: none; overflow: hidden; transition: background-color .16s ease, border-color .16s ease; }
                 .pill:hover { background: rgba(15,23,42,.96); border-color: rgba(56,189,248,.6); }
-                .pill:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
-                .pill svg { width: 14px; height: 14px; flex-shrink: 0; color: #38bdf8; }
+                .pill-main { display: inline-flex; align-items: center; gap: 7px; padding: 7px 8px 7px 12px; border: 0; background: transparent; color: inherit; cursor: pointer; font: inherit; line-height: 1.2; }
+                .pill-main:focus-visible { outline: 2px solid #38bdf8; outline-offset: -2px; border-radius: 999px 0 0 999px; }
+                .pill-main svg { width: 14px; height: 14px; flex-shrink: 0; color: #38bdf8; }
+                .pill-close { display: inline-flex; align-items: center; justify-content: center; width: 26px; align-self: stretch; padding: 0 7px 0 3px; border: 0; border-left: 1px solid rgba(148,163,184,.22); background: transparent; color: #94a3b8; cursor: pointer; transition: color .15s ease, background-color .15s ease; }
+                .pill-close:hover { color: #f8fafc; background: rgba(255,255,255,.1); }
+                .pill-close:focus-visible { outline: 2px solid #38bdf8; outline-offset: -2px; border-radius: 0 999px 999px 0; color: #f8fafc; }
+                .pill-close svg, .hdr-close svg { width: 12px; height: 12px; flex-shrink: 0; }
+                .mini { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border-radius: 999px; border: 1px solid rgba(148,163,184,.42); background: rgba(15,23,42,.82); color: #f8fafc; backdrop-filter: blur(8px); box-shadow: 0 6px 18px rgba(15,23,42,.22); cursor: pointer; opacity: .5; transition: opacity .16s ease, background-color .16s ease, border-color .16s ease; }
+                .mini:hover, .mini:focus-visible { opacity: 1; background: rgba(15,23,42,.96); border-color: rgba(56,189,248,.65); }
+                .mini:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+                .mini svg { width: 14px; height: 14px; color: #38bdf8; flex-shrink: 0; }
+                .mini .dot { position: absolute; right: 3px; top: 3px; width: 6px; height: 6px; border: 1px solid rgba(15,23,42,.9); }
                 .dot { width: 7px; height: 7px; border-radius: 50%; background: #34d399; flex-shrink: 0; }
                 .dot.wt { background: #38bdf8; }
                 .badge { font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: rgba(255,255,255,.14); color: #cbd5e1; letter-spacing: .02em; }
                 .panel { position: absolute; right: 0; bottom: calc(100% + 10px); width: 304px; max-height: 380px; overflow: auto; background: rgba(15,23,42,.95); color: #f1f5f9; border: 1px solid rgba(148,163,184,.32); border-radius: 14px; padding: 10px; box-shadow: 0 18px 42px rgba(2,6,23,.4); backdrop-filter: blur(12px); display: none; box-sizing: border-box; }
                 .panel.open { display: block; }
-                .hdr { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px 8px; border-bottom: 1px solid rgba(148,163,184,.2); margin-bottom: 8px; }
+                .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 4px 8px; border-bottom: 1px solid rgba(148,163,184,.2); margin-bottom: 8px; }
                 .hdr strong { font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
                 .hdr strong svg { width: 14px; height: 14px; color: #38bdf8; }
+                .hdr-actions { display: inline-flex; align-items: center; gap: 6px; }
                 .hdr a { color: #7dd3fc; text-decoration: none; font-size: 11px; cursor: pointer; }
                 .hdr a:hover { text-decoration: underline; }
+                .hdr-close { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border-radius: 6px; border: 1px solid transparent; background: transparent; color: #94a3b8; cursor: pointer; transition: color .15s ease, background-color .15s ease, border-color .15s ease; }
+                .hdr-close:hover { color: #f8fafc; background: rgba(255,255,255,.1); border-color: rgba(148,163,184,.28); }
+                .hdr-close:focus-visible { outline: 2px solid #38bdf8; outline-offset: 1px; color: #f8fafc; }
                 .item { padding: 8px 9px; border-radius: 10px; margin-bottom: 6px; background: rgba(255,255,255,.04); border: 1px solid rgba(148,163,184,.16); transition: background-color .16s ease, border-color .16s ease; }
                 .item.active { background: rgba(56,189,248,.14); border-color: rgba(56,189,248,.45); }
                 .item-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
@@ -169,21 +201,36 @@ public class WorktreeSwitcherFooterProcessor implements TemplateFooterProcessor 
                 .btn:hover { background: rgba(56,189,248,.22); border-color: rgba(56,189,248,.5); }
                 .btn-icon { flex: 0 0 auto; padding: 4px 8px; }
                 .foot { display: flex; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(148,163,184,.2); }
-                @media (prefers-reduced-motion: reduce) { .pill, .item, .btn { transition: none; } }
+                @media (prefers-reduced-motion: reduce) { .pill, .pill-close, .mini, .hdr-close, .item, .btn { transition: none; } }
               `;
               root.appendChild(style);
               var branchSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="18" r="2"/><circle cx="7" cy="6" r="2"/><circle cx="17" cy="12" r="2"/><path d="M7 8v8"/><path d="M7 18c4 0 5-6 8-6"/></svg>';
+              var closeSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>';
+              function createCloseBtn(cls) {
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = cls;
+                btn.setAttribute('aria-label', '关闭悬浮切换栏');
+                btn.setAttribute('title', '关闭（当前标签页会话内收起为角标）');
+                btn.innerHTML = closeSvg;
+                return btn;
+              }
               var panel = document.createElement('div');
               panel.className = 'panel';
               var hdr = document.createElement('div');
               hdr.className = 'hdr';
               var title = document.createElement('strong');
               title.innerHTML = branchSvg + '<span>Theme Worktrees</span>';
+              var hdrActions = document.createElement('div');
+              hdrActions.className = 'hdr-actions';
               var mgr = document.createElement('a');
               mgr.href = '/console/theme-worktree';
               mgr.textContent = '控制台';
+              var hdrClose = createCloseBtn('hdr-close');
+              hdrActions.appendChild(mgr);
+              hdrActions.appendChild(hdrClose);
               hdr.appendChild(title);
-              hdr.appendChild(mgr);
+              hdr.appendChild(hdrActions);
               panel.appendChild(hdr);
               data.worktrees.forEach(function(wt){
                 var row = document.createElement('div');
@@ -236,10 +283,12 @@ public class WorktreeSwitcherFooterProcessor implements TemplateFooterProcessor 
               clearBtn.textContent = '返回主主题';
               foot.appendChild(clearBtn);
               panel.appendChild(foot);
-              var pill = document.createElement('button');
-              pill.type = 'button';
+              var pill = document.createElement('div');
               pill.className = 'pill';
-              pill.setAttribute('aria-expanded', 'false');
+              var pillMain = document.createElement('button');
+              pillMain.type = 'button';
+              pillMain.className = 'pill-main';
+              pillMain.setAttribute('aria-expanded', 'false');
               var dot = document.createElement('span');
               dot.className = 'dot' + (data.currentSlug ? ' wt' : '');
               var iconWrap = document.createElement('span');
@@ -250,16 +299,80 @@ public class WorktreeSwitcherFooterProcessor implements TemplateFooterProcessor 
               var badge = document.createElement('span');
               badge.className = 'badge';
               badge.textContent = data.currentSource;
-              pill.appendChild(dot);
-              pill.appendChild(iconWrap);
-              pill.appendChild(label);
-              pill.appendChild(badge);
-              pill.addEventListener('click', function(){
+              pillMain.appendChild(dot);
+              pillMain.appendChild(iconWrap);
+              pillMain.appendChild(label);
+              pillMain.appendChild(badge);
+              var pillClose = createCloseBtn('pill-close');
+              pill.appendChild(pillMain);
+              pill.appendChild(pillClose);
+              var mini = document.createElement('button');
+              mini.type = 'button';
+              mini.className = 'mini';
+              mini.setAttribute('aria-label', '展开 Theme Worktree 切换器');
+              mini.setAttribute('title', '展开 Theme Worktree 切换器');
+              var miniIcon = document.createElement('span');
+              miniIcon.style.display = 'inline-flex';
+              miniIcon.innerHTML = branchSvg;
+              var miniDot = document.createElement('span');
+              miniDot.className = 'dot' + (data.currentSlug ? ' wt' : '');
+              mini.appendChild(miniIcon);
+              mini.appendChild(miniDot);
+              function closePanel(restoreFocus) {
+                if (!panel.classList.contains('open')) return;
+                panel.classList.remove('open');
+                pillMain.setAttribute('aria-expanded', 'false');
+                if (restoreFocus) {
+                  pillMain.focus();
+                }
+              }
+              function applyCollapsed(collapsed, moveFocus) {
+                panel.classList.remove('open');
+                pillMain.setAttribute('aria-expanded', 'false');
+                if (collapsed) {
+                  pill.hidden = true;
+                  mini.hidden = false;
+                  if (moveFocus) {
+                    mini.focus();
+                  }
+                } else {
+                  mini.hidden = true;
+                  pill.hidden = false;
+                  if (moveFocus) {
+                    pillMain.focus();
+                  }
+                }
+              }
+              function handleClose() {
+                writeClosed(true);
+                applyCollapsed(true, true);
+              }
+              pillMain.addEventListener('click', function(){
                 var open = panel.classList.toggle('open');
-                pill.setAttribute('aria-expanded', String(open));
+                pillMain.setAttribute('aria-expanded', String(open));
               });
+              pillClose.addEventListener('click', handleClose);
+              hdrClose.addEventListener('click', handleClose);
+              mini.addEventListener('click', function(){
+                writeClosed(false);
+                applyCollapsed(false, true);
+              });
+              document.addEventListener('keydown', function(e){
+                if (e.key === 'Escape' && panel.classList.contains('open')) {
+                  closePanel(true);
+                }
+              });
+              document.addEventListener('click', function(e){
+                if (!panel.classList.contains('open')) return;
+                var path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+                if (path.indexOf(host) === -1 && !host.contains(e.target)) {
+                  closePanel(false);
+                }
+              });
+              applyCollapsed(readClosed(), false);
               root.appendChild(panel);
               root.appendChild(pill);
+              root.appendChild(mini);
             })();
             </script>
             """.replace("__WORKTREE_DATA__", json);
