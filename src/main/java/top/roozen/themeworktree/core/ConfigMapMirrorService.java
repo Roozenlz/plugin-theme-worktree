@@ -24,45 +24,85 @@ public class ConfigMapMirrorService {
 
     static final int MAX_OPTIMISTIC_RETRIES = 3;
 
+    public enum MirrorStatus {
+        UPDATED,
+        UNCHANGED,
+        FAILED
+    }
+
+    public record MirrorOutcome(MirrorStatus status, String message) {
+        public boolean isUpdated() {
+            return status == MirrorStatus.UPDATED;
+        }
+
+        public boolean isFailed() {
+            return status == MirrorStatus.FAILED;
+        }
+    }
+
     private final ReactiveExtensionClient client;
 
     public Mono<Boolean> mirrorBaseToShadow(ThemeWorktree wt) {
+        return mirrorBaseToShadowOutcome(wt).map(MirrorOutcome::isUpdated);
+    }
+
+    public Mono<MirrorOutcome> mirrorBaseToShadowOutcome(ThemeWorktree wt) {
         if (wt == null || wt.getSpec() == null || wt.getStatus() == null) {
-            return Mono.just(false);
+            return Mono.just(new MirrorOutcome(MirrorStatus.FAILED, "缺少主主题或影子 ConfigMap 配置"));
         }
         String baseThemeName = wt.getSpec().getBaseThemeName();
         String shadowConfigMapName = wt.getStatus().getShadowConfigMapName();
         if (StringUtils.isAnyBlank(baseThemeName, shadowConfigMapName)) {
-            return Mono.just(false);
+            return Mono.just(new MirrorOutcome(MirrorStatus.FAILED, "缺少主主题名或影子 ConfigMap 名"));
         }
         return client.fetch(Theme.class, baseThemeName)
             .filter(theme -> !WorktreeOverlayManager.isManagedShadow(theme))
-            .mapNotNull(theme -> theme.getSpec() != null ? theme.getSpec().getConfigMapName() : null)
-            .filter(StringUtils::isNotBlank)
-            .flatMap(baseConfigMapName -> {
+            .flatMap(theme -> {
+                String baseConfigMapName = theme.getSpec() != null ? theme.getSpec().getConfigMapName() : null;
+                if (StringUtils.isBlank(baseConfigMapName)) {
+                    return Mono.just(new MirrorOutcome(
+                        MirrorStatus.FAILED, "主主题未声明 ConfigMap: " + baseThemeName
+                    ));
+                }
                 if (baseConfigMapName.equals(shadowConfigMapName)) {
                     log.warn("Guard triggered: refusing to mirror ConfigMap onto itself ({})", baseConfigMapName);
-                    return Mono.just(false);
+                    return Mono.just(new MirrorOutcome(
+                        MirrorStatus.FAILED, "拒绝将 ConfigMap 镜像到自身: " + baseConfigMapName
+                    ));
                 }
                 return client.fetch(ConfigMap.class, baseConfigMapName)
-                    .flatMap(baseCm -> upsertShadowConfigMap(shadowConfigMapName, baseCm.getData()));
+                    .flatMap(baseCm -> upsertShadowConfigMapOutcome(shadowConfigMapName, baseCm.getData()))
+                    .defaultIfEmpty(new MirrorOutcome(
+                        MirrorStatus.FAILED, "未找到主主题 ConfigMap: " + baseConfigMapName
+                    ));
             })
-            .defaultIfEmpty(false);
+            .defaultIfEmpty(new MirrorOutcome(MirrorStatus.FAILED, "未找到主主题: " + baseThemeName))
+            .onErrorResume(e -> {
+                log.warn("Failed to mirror base ConfigMap for {}: {}", baseThemeName, e.getMessage());
+                return Mono.just(new MirrorOutcome(MirrorStatus.FAILED, "镜像 ConfigMap 失败: " + e.getMessage()));
+            });
     }
 
     public Mono<Boolean> mirrorDataToShadow(String shadowConfigMapName, Map<String, String> sourceData) {
-        if (StringUtils.isBlank(shadowConfigMapName)) {
-            return Mono.just(false);
-        }
-        return upsertShadowConfigMap(shadowConfigMapName, sourceData);
+        return mirrorDataToShadowOutcome(shadowConfigMapName, sourceData).map(MirrorOutcome::isUpdated);
     }
 
-    private Mono<Boolean> upsertShadowConfigMap(String shadowConfigMapName, Map<String, String> sourceData) {
+    public Mono<MirrorOutcome> mirrorDataToShadowOutcome(String shadowConfigMapName, Map<String, String> sourceData) {
+        if (StringUtils.isBlank(shadowConfigMapName)) {
+            return Mono.just(new MirrorOutcome(MirrorStatus.FAILED, "影子 ConfigMap 名不能为空"));
+        }
+        return upsertShadowConfigMapOutcome(shadowConfigMapName, sourceData);
+    }
+
+    private Mono<MirrorOutcome> upsertShadowConfigMapOutcome(String shadowConfigMapName, Map<String, String> sourceData) {
         Map<String, String> copied = sourceData != null ? new HashMap<>(sourceData) : new HashMap<>();
         return upsertShadowConfigMapWithRetry(shadowConfigMapName, copied, 0)
+            .map(updated -> updated
+                ? new MirrorOutcome(MirrorStatus.UPDATED, "已从主主题同步最新配置")
+                : new MirrorOutcome(MirrorStatus.UNCHANGED, "配置与主主题一致（无需更新）"))
             .onErrorResume(e -> {
                 log.warn("Failed to mirror ConfigMap {}: {}", shadowConfigMapName, e.getMessage());
-                return Mono.just(false);
+                return Mono.just(new MirrorOutcome(MirrorStatus.FAILED, "镜像 ConfigMap 失败: " + e.getMessage()));
             });
     }
 

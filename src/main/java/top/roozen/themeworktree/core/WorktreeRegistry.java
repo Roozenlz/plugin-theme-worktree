@@ -54,6 +54,7 @@ public class WorktreeRegistry {
 
     private final AtomicReference<IndexSnapshot> snapshotRef = new AtomicReference<>(IndexSnapshot.EMPTY);
     private final Set<String> trackedBaseConfigMaps = ConcurrentHashMap.newKeySet();
+    private final Map<String, Set<String>> baseConfigMapToThemes = new ConcurrentHashMap<>();
 
     public void replaceAll(Collection<ThemeWorktree> worktrees) {
         Map<String, ResolvedWorktree> nextByName = new HashMap<>();
@@ -79,10 +80,48 @@ public class WorktreeRegistry {
         }
     }
 
+    public void replaceTrackedBaseConfigMapMappings(Map<String, Set<String>> mapping) {
+        trackedBaseConfigMaps.clear();
+        baseConfigMapToThemes.clear();
+        if (mapping != null) {
+            for (Map.Entry<String, Set<String>> entry : mapping.entrySet()) {
+                String cmName = entry.getKey();
+                if (StringUtils.isBlank(cmName)) {
+                    continue;
+                }
+                trackedBaseConfigMaps.add(cmName);
+                Set<String> themes = entry.getValue();
+                if (themes != null && !themes.isEmpty()) {
+                    Set<String> copy = ConcurrentHashMap.newKeySet();
+                    themes.stream().filter(StringUtils::isNotBlank).forEach(copy::add);
+                    baseConfigMapToThemes.put(cmName, copy);
+                }
+            }
+        }
+    }
+
     public void trackBaseConfigMap(String configMapName) {
         if (StringUtils.isNotBlank(configMapName)) {
             trackedBaseConfigMaps.add(configMapName);
         }
+    }
+
+    public void trackBaseConfigMap(String configMapName, String baseThemeName) {
+        if (StringUtils.isNotBlank(configMapName)) {
+            trackedBaseConfigMaps.add(configMapName);
+            if (StringUtils.isNotBlank(baseThemeName)) {
+                baseConfigMapToThemes.computeIfAbsent(configMapName, k -> ConcurrentHashMap.newKeySet())
+                    .add(baseThemeName);
+            }
+        }
+    }
+
+    public Set<String> getBaseThemesForConfigMap(String configMapName) {
+        if (StringUtils.isBlank(configMapName)) {
+            return Set.of();
+        }
+        Set<String> themes = baseConfigMapToThemes.get(configMapName);
+        return themes != null ? Set.copyOf(themes) : Set.of();
     }
 
     public boolean isTrackedBaseConfigMap(String configMapName) {
@@ -160,6 +199,7 @@ public class WorktreeRegistry {
     public void clear() {
         snapshotRef.set(IndexSnapshot.EMPTY);
         trackedBaseConfigMaps.clear();
+        baseConfigMapToThemes.clear();
     }
 
     private static IndexSnapshot buildSnapshot(Collection<ResolvedWorktree> items) {

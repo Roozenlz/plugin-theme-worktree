@@ -132,7 +132,41 @@ class ConfigMapMirrorServiceTest {
 
         var service = new ConfigMapMirrorService(client);
         assertThat(service.mirrorBaseToShadow(wt).block()).isFalse();
+        var outcome = service.mirrorBaseToShadowOutcome(wt).block();
+        assertThat(outcome).isNotNull();
+        assertThat(outcome.status()).isEqualTo(ConfigMapMirrorService.MirrorStatus.FAILED);
+        assertThat(outcome.message()).contains("镜像到自身");
         verify(client, never()).update(any(ConfigMap.class));
         verify(client, never()).create(any(ConfigMap.class));
+    }
+
+    @Test
+    void returnsThreeStateMirrorOutcome() {
+        var client = mock(ReactiveExtensionClient.class);
+        var service = new ConfigMapMirrorService(client);
+
+        // UNCHANGED when data matches and MANAGED_LABEL is already set
+        var cm = makeConfigMap("wt-demo-config", Map.of("a", "1"), Map.of(ThemeWorktree.MANAGED_LABEL, "true"));
+        when(client.fetch(ConfigMap.class, "wt-demo-config")).thenReturn(Mono.just(cm));
+        var unchanged = service.mirrorDataToShadowOutcome("wt-demo-config", Map.of("a", "1")).block();
+        assertThat(unchanged.status()).isEqualTo(ConfigMapMirrorService.MirrorStatus.UNCHANGED);
+
+        // UPDATED when data changes
+        when(client.update(any(ConfigMap.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        var updated = service.mirrorDataToShadowOutcome("wt-demo-config", Map.of("a", "2")).block();
+        assertThat(updated.status()).isEqualTo(ConfigMapMirrorService.MirrorStatus.UPDATED);
+
+        // FAILED when base theme is missing
+        when(client.fetch(Theme.class, "missing-theme")).thenReturn(Mono.empty());
+        var wt = new ThemeWorktree();
+        var spec = new ThemeWorktree.Spec();
+        spec.setBaseThemeName("missing-theme");
+        wt.setSpec(spec);
+        var status = new ThemeWorktree.Status();
+        status.setShadowConfigMapName("wt-demo-config");
+        wt.setStatus(status);
+        var failed = service.mirrorBaseToShadowOutcome(wt).block();
+        assertThat(failed.status()).isEqualTo(ConfigMapMirrorService.MirrorStatus.FAILED);
+        assertThat(failed.message()).contains("missing-theme");
     }
 }
