@@ -155,9 +155,13 @@ public class WorktreeConsoleEndpoint implements CustomEndpoint {
 
     private Mono<ServerResponse> syncConfig(ServerRequest request) {
         String name = request.pathVariable("name");
-        return managerService.syncConfig(name)
-            .flatMap(saved -> ServerResponse.ok().bodyValue(saved))
-            .switchIfEmpty(ServerResponse.notFound().build());
+        return managerService.syncConfigDetailed(name)
+            .flatMap(result -> ServerResponse.ok().bodyValue(result))
+            .switchIfEmpty(ServerResponse.notFound().build())
+            .onErrorResume(IllegalArgumentException.class, e ->
+                ServerResponse.badRequest().bodyValue(Map.of("message", e.getMessage())))
+            .onErrorResume(IllegalStateException.class, e ->
+                ServerResponse.status(HttpStatus.valueOf(422)).bodyValue(Map.of("message", e.getMessage())));
     }
 
     private Mono<ServerResponse> cleanupMissing(ServerRequest request) {

@@ -26,7 +26,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.MediaTypeFactory;
 import org.springframework.http.ResponseCookie;
 import org.springframework.http.server.reactive.ServerHttpRequest;
-import org.springframework.lang.NonNull;
+import org.jspecify.annotations.NonNull;
 import org.springframework.stereotype.Component;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.server.ServerWebExchange;
@@ -61,8 +61,17 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
     private static final Pattern THEME_ASSET_PATTERN = Pattern.compile("^/themes/([^/]+)/assets/(.+)$");
     private static final Pattern THEME_SCREENSHOT_PATTERN = Pattern.compile("^/themes/([^/]+)/(screenshot\\.(?:png|jpe?g|webp))$");
 
-    private static final List<String> SKIP_HTML_PREFIXES = List.of(
-        "/console", "/uc", "/apis", "/api", "/actuator", "/login", "/logout", "/themes/", "/upload/", "/webjars/"
+    private static final List<String> SKIP_HTML_SEGMENTS = List.of(
+        "/console", "/uc", "/apis", "/api", "/actuator", "/login", "/logout"
+    );
+    private static final List<String> SKIP_HTML_SUBTREE_PREFIXES = List.of(
+        "/themes/", "/upload/", "/webjars/"
+    );
+    private static final List<String> FAST_SKIP_SEGMENTS = List.of(
+        "/apis", "/api", "/console", "/uc", "/actuator"
+    );
+    private static final List<String> FAST_SKIP_PREFIXES = List.of(
+        "/upload/", "/webjars/"
     );
 
     private final WorktreeSettingsService settingsService;
@@ -78,8 +87,15 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
     @Override
     @NonNull
     public Mono<Void> filter(@NonNull ServerWebExchange exchange, @NonNull WebFilterChain chain) {
-        if (!registry.hasAnyRegistered() && !hasSwitchQueryParam(exchange)) {
-            return chain.filter(exchange);
+        boolean isGetSwitch = HttpMethod.GET.equals(exchange.getRequest().getMethod()) && hasSwitchQueryParam(exchange);
+        if (!isGetSwitch) {
+            if (!registry.hasAnyRegistered()) {
+                return chain.filter(exchange);
+            }
+            String rawPath = StringUtils.defaultIfBlank(exchange.getRequest().getURI().getRawPath(), "/");
+            if (matchesBoundary(rawPath, FAST_SKIP_SEGMENTS, FAST_SKIP_PREFIXES)) {
+                return chain.filter(exchange);
+            }
         }
         return settingsService.getSettings()
             .flatMap(settings -> {
@@ -127,6 +143,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
                 ResponseCookie expired = ResponseCookie.from(COOKIE_WORKTREE, "")
                     .path("/")
                     .httpOnly(true)
+                    .secure(isSecureRequest(exchange))
                     .sameSite("Lax")
                     .maxAge(Duration.ZERO)
                     .build();
@@ -182,6 +199,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
             exchange.getResponse().addCookie(ResponseCookie.from(COOKIE_WORKTREE, "")
                 .path("/")
                 .httpOnly(true)
+                .secure(isSecureRequest(exchange))
                 .sameSite("Lax")
                 .maxAge(Duration.ZERO)
                 .build());
@@ -200,11 +218,22 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
         }
 
         URI reqUri = exchange.getRequest().getURI();
-        String scheme = StringUtils.defaultIfBlank(reqUri.getScheme(), "http");
-        int port = reqUri.getPort();
-        String portPart = port > 0 && port != 80 && port != 443 ? ":" + port : "";
-        String mainUrl = scheme + "://localhost" + portPart + "/";
-        String consoleUrl = mainUrl + "console/theme-worktree";
+        String host = WorktreeHostPolicy.extractHost(exchange);
+        String mainUrl;
+        String consoleUrl;
+        if (StringUtils.isNotBlank(WorktreeHostPolicy.extractLocalhostSubdomainSlug(host))) {
+            String scheme = "https".equalsIgnoreCase(reqUri.getScheme()) ? "https" : "http";
+            int port = reqUri.getPort();
+            String portPart = port > 0 && port != 80 && port != 443 ? ":" + port : "";
+            String baseOrigin = scheme + "://localhost" + portPart;
+            mainUrl = baseOrigin + "/";
+            consoleUrl = baseOrigin + "/console/theme-worktree";
+        } else {
+            mainUrl = "/?__wt=__clear__";
+            consoleUrl = "/console/theme-worktree";
+        }
+        String safeMainUrl = escapeHtml(mainUrl);
+        String safeConsoleUrl = escapeHtml(consoleUrl);
 
         String title = !wt.enabled() ? "Worktree 已禁用" : "Worktree 暂不可用";
         String reason = !wt.enabled()
@@ -250,7 +279,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
               </div>
             </body>
             </html>
-            """.formatted(title, slug, slug, title, reason, mainUrl, consoleUrl);
+            """.formatted(title, slug, slug, title, reason, safeMainUrl, safeConsoleUrl);
 
         if (HttpMethod.HEAD.equals(exchange.getRequest().getMethod())) {
             return response.setComplete();
@@ -422,11 +451,13 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
 
     private Mono<Void> handleCookieSwitchRedirect(ServerWebExchange exchange) {
         String target = exchange.getRequest().getQueryParams().getFirst(QUERY_SWITCH_PARAM);
+        boolean secure = isSecureRequest(exchange);
         ResponseCookie cookie;
         if (StringUtils.isBlank(target) || CLEAR_TOKEN.equalsIgnoreCase(target)) {
             cookie = ResponseCookie.from(COOKIE_WORKTREE, "")
                 .path("/")
                 .httpOnly(true)
+                .secure(secure)
                 .sameSite("Lax")
                 .maxAge(Duration.ZERO)
                 .build();
@@ -436,6 +467,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
                 cookie = ResponseCookie.from(COOKIE_WORKTREE, "")
                     .path("/")
                     .httpOnly(true)
+                    .secure(secure)
                     .sameSite("Lax")
                     .maxAge(Duration.ZERO)
                     .build();
@@ -443,6 +475,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
                 cookie = ResponseCookie.from(COOKIE_WORKTREE, slug)
                     .path("/")
                     .httpOnly(true)
+                    .secure(secure)
                     .sameSite("Lax")
                     .maxAge(Duration.ofDays(7))
                     .build();
@@ -453,7 +486,7 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
             .replaceQueryParam(QUERY_SWITCH_PARAM)
             .build(true)
             .toUri();
-        String location = StringUtils.defaultIfBlank(cleanUri.getRawPath(), "/")
+        String location = sanitizeRedirectPath(cleanUri.getRawPath())
             + (StringUtils.isNotBlank(cleanUri.getRawQuery()) ? "?" + cleanUri.getRawQuery() : "");
 
         var response = exchange.getResponse();
@@ -464,13 +497,39 @@ public class WorktreeRoutingWebFilter implements AdditionalWebFilter {
         return response.setComplete();
     }
 
+    static String sanitizeRedirectPath(String rawPath) {
+        String p = StringUtils.defaultIfBlank(rawPath, "/");
+        int idx = 0;
+        while (idx < p.length() && (p.charAt(idx) == '/' || p.charAt(idx) == '\\')) {
+            idx++;
+        }
+        return "/" + p.substring(idx);
+    }
+
+    private static boolean isSecureRequest(ServerWebExchange exchange) {
+        String scheme = exchange.getRequest().getURI().getScheme();
+        return "https".equalsIgnoreCase(scheme) || exchange.getRequest().getSslInfo() != null;
+    }
+
     private boolean hasSwitchQueryParam(ServerWebExchange exchange) {
         MultiValueMap<String, String> params = exchange.getRequest().getQueryParams();
         return params.containsKey(QUERY_SWITCH_PARAM);
     }
 
-    private boolean shouldSkipHtmlRouting(String path) {
-        for (String prefix : SKIP_HTML_PREFIXES) {
+    boolean shouldSkipHtmlRouting(String path) {
+        return matchesBoundary(path, SKIP_HTML_SEGMENTS, SKIP_HTML_SUBTREE_PREFIXES);
+    }
+
+    private static boolean matchesBoundary(String path, List<String> exactSegments, List<String> subtreePrefixes) {
+        if (StringUtils.isBlank(path)) {
+            return false;
+        }
+        for (String seg : exactSegments) {
+            if (path.equals(seg) || path.startsWith(seg + "/")) {
+                return true;
+            }
+        }
+        for (String prefix : subtreePrefixes) {
             if (path.startsWith(prefix)) {
                 return true;
             }

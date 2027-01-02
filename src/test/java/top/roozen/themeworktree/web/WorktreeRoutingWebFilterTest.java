@@ -379,4 +379,114 @@ class WorktreeRoutingWebFilterTest {
         assertThat(captured.get().getAttributes().get(ResolvedWorktreeContext.ALLOWED_ATTR)).isEqualTo(Boolean.TRUE);
         assertThat(captured.get().getAttributes().get(ThemeContextBridge.THEME_CONTEXT_CLASS_NAME)).isSameAs(fakeCtx);
     }
+
+    @Test
+    void skipsOnlyExactSegmentsAndRoutesLookalikeFrontendPages(@TempDir Path tempDir) {
+        var registry = new WorktreeRegistry();
+        registry.replaceAll(List.of(buildReadyWorktree("feat-a", tempDir)));
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(WorktreePluginSettings.defaults()));
+        var filter = new WorktreeRoutingWebFilter(
+            settingsService, createHostPolicy(mock(RoleService.class), false), registry, mock(ThemeContextBridge.class)
+        );
+
+        // Lookalike frontend pages must NOT be skipped
+        for (String page : List.of("/api-guide", "/uc-work", "/login-story", "/console-guide", "/logout-notice")) {
+            assertThat(filter.shouldSkipHtmlRouting(page))
+                .as("Frontend page %s must be routed", page)
+                .isFalse();
+            AtomicReference<ServerWebExchange> captured = new AtomicReference<>();
+            var ex = MockServerWebExchange.from(
+                MockServerHttpRequest.get("http://feat-a.localhost:8090" + page)
+                    .header("Host", "feat-a.localhost:8090")
+                    .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
+            );
+            filter.filter(ex, e -> {
+                captured.set(e);
+                return Mono.empty();
+            }).block();
+            assertThat(captured.get().getRequest().getQueryParams().getFirst("preview-theme"))
+                .as("Frontend page %s should receive preview-theme", page)
+                .isEqualTo("wt-theme-demo-feat-a");
+        }
+
+        // Exact backend/auth/asset segments MUST be skipped
+        for (String skip : List.of(
+            "/api", "/api/v1", "/apis/x", "/uc", "/uc/profile",
+            "/console", "/console/dashboard", "/login", "/login/oauth",
+            "/logout", "/actuator/health", "/upload/a.png", "/webjars/x.js"
+        )) {
+            assertThat(filter.shouldSkipHtmlRouting(skip))
+                .as("Path %s must be skipped", skip)
+                .isTrue();
+        }
+    }
+
+    @Test
+    void sanitizesCookieRedirectSetsSecureOnHttpsAndUsesRelativeOriginOnUnavailable(@TempDir Path tempDir) {
+        var disabled = buildReadyWorktree("paused", tempDir);
+        disabled.getSpec().setEnabled(false);
+        var registry = new WorktreeRegistry();
+        registry.replaceAll(List.of(
+            buildReadyWorktree("feat-a", tempDir),
+            disabled
+        ));
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(WorktreePluginSettings.defaults()));
+        var filter = new WorktreeRoutingWebFilter(
+            settingsService, createHostPolicy(mock(RoleService.class), false), registry, mock(ThemeContextBridge.class)
+        );
+
+        // Open redirect prevention
+        assertThat(WorktreeRoutingWebFilter.sanitizeRedirectPath("//evil.example/path")).isEqualTo("/evil.example/path");
+        assertThat(WorktreeRoutingWebFilter.sanitizeRedirectPath("/\\evil.example/path")).isEqualTo("/evil.example/path");
+        assertThat(WorktreeRoutingWebFilter.sanitizeRedirectPath("///foo")).isEqualTo("/foo");
+        assertThat(WorktreeRoutingWebFilter.sanitizeRedirectPath("/posts")).isEqualTo("/posts");
+
+        var redirectEx = MockServerWebExchange.from(
+            MockServerHttpRequest.method(HttpMethod.GET, URI.create("https://localhost:8443//evil.example/x?__wt=feat-a&p=1"))
+                .header("Host", "localhost:8443")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
+        );
+        filter.filter(redirectEx, e -> Mono.empty()).block();
+        assertThat(redirectEx.getResponse().getStatusCode()).isEqualTo(HttpStatus.FOUND);
+        assertThat(redirectEx.getResponse().getHeaders().getFirst("Location")).isEqualTo("/evil.example/x?p=1");
+        var cookie = redirectEx.getResponse().getCookies().getFirst(WorktreeRoutingWebFilter.COOKIE_WORKTREE);
+        assertThat(cookie).isNotNull();
+        assertThat(cookie.isSecure()).isTrue();
+
+        // 503 unavailable page on non-subdomain host uses relative clear link instead of hardcoded localhost
+        var unavailableEx = MockServerWebExchange.from(
+            MockServerHttpRequest.get("http://localhost:8090/")
+                .header("Host", "localhost:8090")
+                .header(WorktreeRoutingWebFilter.HEADER_WORKTREE, "paused")
+                .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
+        );
+        filter.filter(unavailableEx, e -> Mono.empty()).block();
+        assertThat(unavailableEx.getResponse().getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(unavailableEx.getResponse().getBodyAsString().block())
+            .contains("href=\"/?__wt=__clear__\"")
+            .doesNotContain("://localhost:8090/");
+    }
+
+    @Test
+    void fastSkipsBackendAndUploadPathsWithoutCallingSettingsOrHostPolicy(@TempDir Path tempDir) {
+        var registry = new WorktreeRegistry();
+        registry.replaceAll(List.of(buildReadyWorktree("feat-a", tempDir)));
+        var settingsService = mock(WorktreeSettingsService.class);
+        var hostPolicy = mock(WorktreeHostPolicy.class);
+        var filter = new WorktreeRoutingWebFilter(
+            settingsService, hostPolicy, registry, mock(ThemeContextBridge.class)
+        );
+
+        for (String path : List.of("/apis/content.halo.run/v1alpha1/posts", "/console/dashboard", "/upload/a.png")) {
+            var ex = MockServerWebExchange.from(
+                MockServerHttpRequest.get("http://localhost:8090" + path)
+                    .header("Host", "localhost:8090")
+                    .remoteAddress(new InetSocketAddress("127.0.0.1", 54321))
+            );
+            filter.filter(ex, e -> Mono.empty()).block();
+        }
+        org.mockito.Mockito.verifyNoInteractions(settingsService, hostPolicy);
+    }
 }

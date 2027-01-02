@@ -318,8 +318,14 @@ async function handleReload(item: ThemeWorktree) {
 async function handleSyncConfig(item: ThemeWorktree) {
   busyActionName.value = item.metadata.name;
   try {
-    await worktreeApi.syncConfig(item.metadata.name);
-    Toast.success(`已从主主题同步配置到 ${item.spec.slug}`);
+    const { data } = await worktreeApi.syncConfig(item.metadata.name);
+    if (data?.status === "UNCHANGED") {
+      Toast.info(data.message || `${item.spec.slug} 配置与主主题一致（无需更新）`);
+    } else if (data?.status === "FAILED") {
+      Toast.error(data.message || "同步配置失败");
+    } else {
+      Toast.success(data?.message || `已从主主题同步配置到 ${item.spec.slug}`);
+    }
     await fetchList(true);
   } catch (err) {
     Toast.error(errMessage(err, "同步配置失败"));
@@ -333,9 +339,23 @@ async function handleSyncConfigAll() {
   batchSyncing.value = true;
   try {
     const { data } = await worktreeApi.syncConfigAll();
-    const msg = `批量同步完成：成功 ${data.succeeded}/${data.total}`;
+    const parts = [`更新 ${data.succeeded}`];
+    if ((data.unchanged ?? 0) > 0) {
+      parts.push(`一致 ${data.unchanged}`);
+    }
     if (data.failed > 0) {
-      Toast.warning(`${msg}，失败 ${data.failed}`);
+      parts.push(`失败 ${data.failed}`);
+    }
+    const msg = `批量同步完成（共 ${data.total}）：${parts.join("，")}`;
+    if (data.failed > 0) {
+      const detail = data.errors?.[0] ? ` — ${data.errors[0]}` : "";
+      if (data.succeeded === 0 && (data.unchanged ?? 0) === 0) {
+        Toast.error(`${msg}${detail}`);
+      } else {
+        Toast.warning(`${msg}${detail}`);
+      }
+    } else if (data.succeeded === 0 && (data.unchanged ?? 0) > 0) {
+      Toast.info(msg);
     } else {
       Toast.success(msg);
     }

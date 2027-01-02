@@ -258,6 +258,9 @@ class WorktreeManagerServiceTest {
             });
         when(client.fetch(ThemeWorktree.class, "wt-theme-demo-feat")).thenReturn(Mono.just(wt));
         when(mirrorService.mirrorBaseToShadow(any(ThemeWorktree.class))).thenReturn(Mono.just(true));
+        when(mirrorService.mirrorBaseToShadowOutcome(any(ThemeWorktree.class)))
+            .thenReturn(Mono.just(new ConfigMapMirrorService.MirrorOutcome(
+                ConfigMapMirrorService.MirrorStatus.UPDATED, "已从主主题同步最新配置")));
         when(client.update(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
         when(overlayManager.ensureOverlayAndShadowTheme(
             any(ThemeWorktree.class), any(Theme.class), any(Boolean.class), anyList()))
@@ -743,5 +746,83 @@ class WorktreeManagerServiceTest {
 
         verify(overlayManager).ensureOverlayAndShadowTheme(any(ThemeWorktree.class), any(Theme.class), any(Boolean.class), anyList());
         assertThat(registry.findRoutableBySlug("feat")).isPresent();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void enforcesStrictConfigModeAndHonestThreeStateSync(@TempDir Path tempDir) {
+        var client = mock(ReactiveExtensionClient.class);
+        var settingsService = mock(WorktreeSettingsService.class);
+        when(settingsService.getSettings()).thenReturn(Mono.just(settingsWithRoot(tempDir)));
+        var overlayManager = mock(WorktreeOverlayManager.class);
+        var mirrorService = mock(ConfigMapMirrorService.class);
+        var registry = new WorktreeRegistry();
+
+        var mirrorUpdated = existingWorktree(tempDir.resolve("a"), true, "wt-theme-demo-a");
+        mirrorUpdated.getMetadata().setName("wt-theme-demo-a");
+        mirrorUpdated.getSpec().setSlug("a");
+        mirrorUpdated.getSpec().setConfigMode(ThemeWorktree.ConfigMode.MIRROR);
+
+        var mirrorUnchanged = existingWorktree(tempDir.resolve("b"), true, "wt-theme-demo-b");
+        mirrorUnchanged.getMetadata().setName("wt-theme-demo-b");
+        mirrorUnchanged.getSpec().setSlug("b");
+        mirrorUnchanged.getSpec().setConfigMode(ThemeWorktree.ConfigMode.MIRROR);
+
+        var isolated = existingWorktree(tempDir.resolve("c"), true, "wt-theme-demo-c");
+        isolated.getMetadata().setName("wt-theme-demo-c");
+        isolated.getSpec().setSlug("c");
+        isolated.getSpec().setConfigMode(ThemeWorktree.ConfigMode.ISOLATED);
+
+        when(client.fetch(ThemeWorktree.class, "wt-theme-demo-a")).thenReturn(Mono.just(mirrorUpdated));
+        when(client.fetch(ThemeWorktree.class, "wt-theme-demo-b")).thenReturn(Mono.just(mirrorUnchanged));
+        when(client.fetch(ThemeWorktree.class, "wt-theme-demo-c")).thenReturn(Mono.just(isolated));
+        when(client.listAll(any(Class.class), any(ListOptions.class), any(Sort.class)))
+            .thenAnswer(inv -> {
+                Class<?> type = inv.getArgument(0);
+                if (type.equals(Theme.class)) return Flux.just(baseTheme());
+                if (type.equals(ThemeWorktree.class)) return Flux.just(mirrorUpdated, mirrorUnchanged, isolated);
+                return Flux.empty();
+            });
+        when(client.update(any(ThemeWorktree.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(mirrorService.mirrorBaseToShadowOutcome(mirrorUpdated))
+            .thenReturn(Mono.just(new ConfigMapMirrorService.MirrorOutcome(
+                ConfigMapMirrorService.MirrorStatus.UPDATED, "已从主主题同步最新配置")));
+        when(mirrorService.mirrorBaseToShadowOutcome(mirrorUnchanged))
+            .thenReturn(Mono.just(new ConfigMapMirrorService.MirrorOutcome(
+                ConfigMapMirrorService.MirrorStatus.UNCHANGED, "配置与主主题一致（无需更新）")));
+
+        var service = new WorktreeManagerService(client, settingsService, overlayManager, mirrorService, registry);
+
+        // 1. Invalid configMode rejected with IllegalArgumentException (never coerced to MIRROR)
+        assertThatThrownBy(() -> service.update(
+            "wt-theme-demo-a",
+            new WorktreeManagerService.UpdateRequest(null, null, "ISOLATD", null, null)
+        ).block())
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("MIRROR");
+
+        // 2. ISOLATED worktree rejects manual sync without touching mirrorService
+        assertThatThrownBy(() -> service.syncConfigDetailed("wt-theme-demo-c").block())
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("ISOLATED");
+        verify(mirrorService, never()).mirrorBaseToShadowOutcome(isolated);
+
+        // 3. Batch sync skips ISOLATED and reports UPDATED + UNCHANGED counts honestly
+        var batch = service.syncConfigAll().block();
+        assertThat(batch).isNotNull();
+        assertThat(batch.total()).isEqualTo(2);
+        assertThat(batch.succeeded()).isEqualTo(1);
+        assertThat(batch.unchanged()).isEqualTo(1);
+        assertThat(batch.failed()).isZero();
+
+        // 4. FAILED mirror outcome surfaces error without stamping lastConfigMirroredAt
+        mirrorUpdated.getStatus().setLastConfigMirroredAt(null);
+        when(mirrorService.mirrorBaseToShadowOutcome(mirrorUpdated))
+            .thenReturn(Mono.just(new ConfigMapMirrorService.MirrorOutcome(
+                ConfigMapMirrorService.MirrorStatus.FAILED, "主主题 ConfigMap 缺失")));
+        assertThatThrownBy(() -> service.syncConfigDetailed("wt-theme-demo-a").block())
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("缺失");
+        assertThat(mirrorUpdated.getStatus().getLastConfigMirroredAt()).isNull();
     }
 }

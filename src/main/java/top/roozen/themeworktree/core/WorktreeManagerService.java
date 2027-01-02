@@ -58,7 +58,13 @@ public class WorktreeManagerService {
     public record ScanResult(int discovered, int created, int updated, int markedMissing, List<String> errors) {
     }
 
-    public record BatchResult(int total, int succeeded, int failed, List<String> errors) {
+    public record BatchResult(int total, int succeeded, int unchanged, int failed, List<String> errors) {
+        public BatchResult(int total, int succeeded, int failed, List<String> errors) {
+            this(total, succeeded, 0, failed, errors);
+        }
+    }
+
+    public record SyncConfigResult(String status, boolean updated, String message, ThemeWorktree worktree) {
     }
 
     public record BrowseEntry(
@@ -737,17 +743,42 @@ public class WorktreeManagerService {
     }
 
     public Mono<ThemeWorktree> syncConfig(String name) {
+        return syncConfigDetailed(name).map(SyncConfigResult::worktree);
+    }
+
+    public Mono<SyncConfigResult> syncConfigDetailed(String name) {
         return client.fetch(ThemeWorktree.class, name)
             .filter(WorktreeManagerService::isNotDeleted)
-            .flatMap(wt -> mirrorService.mirrorBaseToShadow(wt)
-                .flatMap(updated -> {
-                    var status = wt.getStatus() != null ? wt.getStatus() : new ThemeWorktree.Status();
-                    status.setLastConfigMirroredAt(Instant.now());
-                    status.setMessage(updated ? "已从主主题同步最新配置" : "配置与主主题一致（无需更新）");
-                    wt.setStatus(status);
-                    return client.update(wt);
-                })
-                .doOnNext(registry::upsert));
+            .flatMap(wt -> {
+                if (wt.effectiveConfigMode() == ThemeWorktree.ConfigMode.ISOLATED) {
+                    return Mono.error(new IllegalArgumentException(
+                        "当前处于 ISOLATED（独立配置）模式，已拒绝覆盖影子配置；请先切回 MIRROR 模式"
+                    ));
+                }
+                return mirrorService.mirrorBaseToShadowOutcome(wt)
+                    .flatMap(outcome -> {
+                        var status = wt.getStatus() != null ? wt.getStatus() : new ThemeWorktree.Status();
+                        status.setMessage(outcome.message());
+                        if (outcome.isFailed()) {
+                            wt.setStatus(status);
+                            return client.update(wt)
+                                .doOnNext(registry::upsert)
+                                .then(Mono.error(new IllegalStateException(outcome.message())));
+                        }
+                        if (outcome.isUpdated()) {
+                            status.setLastConfigMirroredAt(Instant.now());
+                        }
+                        wt.setStatus(status);
+                        return client.update(wt)
+                            .doOnNext(registry::upsert)
+                            .map(saved -> new SyncConfigResult(
+                                outcome.status().name(),
+                                outcome.isUpdated(),
+                                outcome.message(),
+                                saved
+                            ));
+                    });
+            });
     }
 
     public Mono<Integer> cleanupMissing() {
@@ -765,19 +796,27 @@ public class WorktreeManagerService {
             .flatMap(all -> {
                 List<ThemeWorktree> targets = all.stream()
                     .filter(ThemeWorktree::isEnabled)
+                    .filter(wt -> wt.effectiveConfigMode() == ThemeWorktree.ConfigMode.MIRROR)
                     .filter(wt -> wt.getStatus() != null && wt.getStatus().getPhase() == ThemeWorktree.Phase.READY)
                     .toList();
-                int[] counts = new int[2]; // [succeeded, failed]
+                int[] counts = new int[3]; // [succeeded, unchanged, failed]
                 List<String> errors = new ArrayList<>();
                 return Flux.fromIterable(targets)
-                    .concatMap(wt -> syncConfig(wt.getMetadata().getName())
-                        .doOnNext(ignored -> counts[0]++)
+                    .concatMap(wt -> syncConfigDetailed(wt.getMetadata().getName())
+                        .doOnNext(res -> {
+                            if (res.updated()) {
+                                counts[0]++;
+                            } else {
+                                counts[1]++;
+                            }
+                        })
                         .onErrorResume(e -> {
-                            counts[1]++;
+                            counts[2]++;
                             errors.add(wt.getSpec().getSlug() + ": " + e.getMessage());
                             return Mono.empty();
                         }))
-                    .then(Mono.fromSupplier(() -> new BatchResult(targets.size(), counts[0], counts[1], errors)));
+                    .then(Mono.fromSupplier(() ->
+                        new BatchResult(targets.size(), counts[0], counts[1], counts[2], errors)));
             });
     }
 
@@ -848,8 +887,8 @@ public class WorktreeManagerService {
                 status.setLastSyncedAt(Instant.now());
                 wt.setStatus(status);
 
-                if (baseTheme.getSpec() != null) {
-                    registry.trackBaseConfigMap(baseTheme.getSpec().getConfigMapName());
+                if (baseTheme.getSpec() != null && baseTheme.getMetadata() != null) {
+                    registry.trackBaseConfigMap(baseTheme.getSpec().getConfigMapName(), baseTheme.getMetadata().getName());
                 }
 
                 Mono<Void> mirrorStep = wt.effectiveConfigMode() == ThemeWorktree.ConfigMode.MIRROR
@@ -941,11 +980,18 @@ public class WorktreeManagerService {
     }
 
     private void trackBaseConfigMaps(Map<String, Theme> baseThemes) {
-        List<String> cmNames = baseThemes.values().stream()
-            .filter(t -> t.getSpec() != null && StringUtils.isNotBlank(t.getSpec().getConfigMapName()))
-            .map(t -> t.getSpec().getConfigMapName())
-            .toList();
-        registry.replaceTrackedBaseConfigMaps(cmNames);
+        Map<String, Set<String>> mapping = new HashMap<>();
+        for (Theme theme : baseThemes.values()) {
+            if (theme == null || theme.getSpec() == null || theme.getMetadata() == null) {
+                continue;
+            }
+            String cmName = theme.getSpec().getConfigMapName();
+            String themeName = theme.getMetadata().getName();
+            if (StringUtils.isNoneBlank(cmName, themeName)) {
+                mapping.computeIfAbsent(cmName, k -> new HashSet<>()).add(themeName);
+            }
+        }
+        registry.replaceTrackedBaseConfigMapMappings(mapping);
     }
 
     private Mono<Map<String, Theme>> loadInstalledBaseThemes() {
@@ -1030,10 +1076,17 @@ public class WorktreeManagerService {
     }
 
     private ThemeWorktree.ConfigMode parseConfigMode(String raw) {
-        if ("ISOLATED".equalsIgnoreCase(raw)) {
+        if (StringUtils.isBlank(raw)) {
+            return ThemeWorktree.ConfigMode.MIRROR;
+        }
+        String normalized = raw.trim();
+        if ("MIRROR".equalsIgnoreCase(normalized)) {
+            return ThemeWorktree.ConfigMode.MIRROR;
+        }
+        if ("ISOLATED".equalsIgnoreCase(normalized)) {
             return ThemeWorktree.ConfigMode.ISOLATED;
         }
-        return ThemeWorktree.ConfigMode.MIRROR;
+        throw new IllegalArgumentException("不支持的 configMode: " + raw + "，仅允许 MIRROR 或 ISOLATED");
     }
 
     private String normalizePathString(String raw) {

@@ -73,8 +73,16 @@ export interface ScanResult {
 export interface BatchResult {
   total: number;
   succeeded: number;
+  unchanged?: number;
   failed: number;
   errors: string[];
+}
+
+export interface SyncConfigResult {
+  status: "UPDATED" | "UNCHANGED" | "FAILED";
+  updated: boolean;
+  message: string;
+  worktree?: ThemeWorktree;
 }
 
 export interface BrowseEntry {
@@ -130,7 +138,7 @@ export const worktreeApi = {
   reload: (name: string) =>
     axiosInstance.post<ThemeWorktree>(`${BASE}/worktrees/${encodeURIComponent(name)}/reload`),
   syncConfig: (name: string) =>
-    axiosInstance.post<ThemeWorktree>(`${BASE}/worktrees/${encodeURIComponent(name)}/sync-config`),
+    axiosInstance.post<SyncConfigResult>(`${BASE}/worktrees/${encodeURIComponent(name)}/sync-config`),
   cleanup: () =>
     axiosInstance.post<{ removed: number }>(`${BASE}/worktrees/cleanup`),
   syncConfigAll: () =>

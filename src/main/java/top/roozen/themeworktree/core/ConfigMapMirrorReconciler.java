@@ -1,16 +1,13 @@
 package top.roozen.themeworktree.core;
 
 import java.time.Duration;
-import java.util.List;
+import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
-import run.halo.app.core.extension.Theme;
 import run.halo.app.extension.ConfigMap;
 import run.halo.app.extension.ExtensionClient;
-import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.controller.Controller;
 import run.halo.app.extension.controller.ControllerBuilder;
 import run.halo.app.extension.controller.Reconciler;
@@ -22,8 +19,9 @@ import top.roozen.themeworktree.extension.ThemeWorktree;
 @RequiredArgsConstructor
 public class ConfigMapMirrorReconciler implements Reconciler<Reconciler.Request> {
 
+    static final Duration REQUEUE_BACKOFF = Duration.ofSeconds(5);
+    static final String PLUGIN_CONFIGMAP_NAME = "plugin-theme-worktree-configmap";
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
-    private static final String PLUGIN_CONFIGMAP_NAME = "plugin-theme-worktree-configmap";
 
     private final ExtensionClient client;
     private final WorktreeRegistry registry;
@@ -41,10 +39,12 @@ public class ConfigMapMirrorReconciler implements Reconciler<Reconciler.Request>
             settingsService.invalidate();
             return Result.doNotRetry();
         }
-        if (registry.listRoutable().isEmpty() || configMapName.startsWith("plugin-")) {
+        if (configMapName.startsWith("plugin-") || !registry.isTrackedBaseConfigMap(configMapName)) {
             return Result.doNotRetry();
         }
-        if (registry.hasTrackedBaseConfigMaps() && !registry.isTrackedBaseConfigMap(configMapName)) {
+
+        Set<String> baseThemeNames = registry.getBaseThemesForConfigMap(configMapName);
+        if (baseThemeNames.isEmpty()) {
             return Result.doNotRetry();
         }
 
@@ -53,19 +53,15 @@ public class ConfigMapMirrorReconciler implements Reconciler<Reconciler.Request>
             return Result.doNotRetry();
         }
         ConfigMap cm = cmOpt.get();
-        if (cm.getMetadata().getLabels() != null
+        if (cm.getMetadata() != null
+            && cm.getMetadata().getLabels() != null
             && "true".equalsIgnoreCase(cm.getMetadata().getLabels().get(ThemeWorktree.MANAGED_LABEL))) {
             return Result.doNotRetry();
         }
 
-        List<Theme> matchingThemes = client.listAll(Theme.class, ListOptions.builder().build(), Sort.unsorted())
-            .stream()
-            .filter(t -> !WorktreeOverlayManager.isManagedShadow(t))
-            .filter(t -> t.getSpec() != null && configMapName.equals(t.getSpec().getConfigMapName()))
-            .toList();
-
-        for (Theme baseTheme : matchingThemes) {
-            var targets = registry.listByBaseTheme(baseTheme.getMetadata().getName());
+        boolean needsRetry = false;
+        for (String baseThemeName : baseThemeNames) {
+            var targets = registry.listByBaseTheme(baseThemeName);
             for (var wt : targets) {
                 if (!wt.enabled()
                     || wt.configMode() != ThemeWorktree.ConfigMode.MIRROR
@@ -73,24 +69,44 @@ public class ConfigMapMirrorReconciler implements Reconciler<Reconciler.Request>
                     continue;
                 }
                 try {
-                    Boolean updated = mirrorService.mirrorDataToShadow(wt.shadowConfigMapName(), cm.getData())
+                    var outcome = mirrorService.mirrorDataToShadowOutcome(wt.shadowConfigMapName(), cm.getData())
                         .block(TIMEOUT);
-                    if (Boolean.TRUE.equals(updated)) {
+                    if (outcome == null || outcome.isFailed()) {
+                        needsRetry = true;
+                        log.warn(
+                            "Mirroring ConfigMap {} -> {} failed: {}",
+                            configMapName,
+                            wt.shadowConfigMapName(),
+                            outcome != null ? outcome.message() : "null outcome"
+                        );
+                    } else if (outcome.isUpdated()) {
                         mirrorService.stampMirroredTime(wt.name()).block(TIMEOUT);
                         log.debug("Mirrored base ConfigMap {} -> {}", configMapName, wt.shadowConfigMapName());
                     }
                 } catch (Exception e) {
+                    needsRetry = true;
                     log.warn("Error mirroring ConfigMap {} -> {}: {}", configMapName, wt.shadowConfigMapName(), e.getMessage());
                 }
             }
         }
-        return Result.doNotRetry();
+        return needsRetry ? Result.requeue(REQUEUE_BACKOFF) : Result.doNotRetry();
+    }
+
+    boolean shouldWatchConfigMap(ConfigMap cm) {
+        if (cm == null || cm.getMetadata() == null || StringUtils.isBlank(cm.getMetadata().getName())) {
+            return false;
+        }
+        String name = cm.getMetadata().getName();
+        return PLUGIN_CONFIGMAP_NAME.equals(name) || registry.isTrackedBaseConfigMap(name);
     }
 
     @Override
     public Controller setupWith(ControllerBuilder builder) {
         return builder
             .extension(new ConfigMap())
+            .syncAllOnStart(false)
+            .onAddMatcher(ext -> ext instanceof ConfigMap cm && shouldWatchConfigMap(cm))
+            .onUpdateMatcher(ext -> ext instanceof ConfigMap cm && shouldWatchConfigMap(cm))
             .build();
     }
 }
